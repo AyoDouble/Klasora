@@ -1,4 +1,5 @@
 const LOCAL_APP_URL = 'http://localhost:3000';
+const DEFAULT_PRODUCTION_APP_URL = 'https://klasora.vercel.app';
 
 const APP_URL_KEYS = ['PUBLIC_APP_URL', 'APP_URL', 'SITE_URL', 'SUPABASE_SITE_URL'];
 const VERCEL_URL_KEYS = ['VERCEL_URL', 'VERCEL_BRANCH_URL', 'VERCEL_PROJECT_PRODUCTION_URL'];
@@ -82,7 +83,7 @@ function getAuthRedirectUrl(req, path = '/', env = process.env) {
   if (fallbackOrigin) return new URL(path, fallbackOrigin).toString();
   if (!isProduction) return new URL(path, LOCAL_APP_URL).toString();
 
-  throw new Error('Set PUBLIC_APP_URL or APP_URL to the deployed Klasora origin before generating auth links');
+  return new URL(path, DEFAULT_PRODUCTION_APP_URL).toString();
 }
 
 module.exports = { getAuthRedirectUrl };
