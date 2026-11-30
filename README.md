@@ -203,10 +203,13 @@ Push notifications are optional; if enabled, configure a matching
 values in source control or support messages. Redeploy after changing environment
 variables.
 
-In Vercel, set `APP_URL=https://klasora.vercel.app` for Production and Preview
-environments (or set `PUBLIC_APP_URL` to the intended public origin). These variables
-provide an explicit redirect URL to Supabase; Supabase's Dashboard Site URL is not
-retrieved by the server at runtime. The server uses a request Origin only when it exactly
+Set `APP_URL=https://klasora.vercel.app` on the Railway backend (and in Vercel for
+Production and Preview environments), or set `PUBLIC_APP_URL` to the intended public
+origin. These variables provide an explicit redirect URL to Supabase; Supabase's
+Dashboard Site URL is not retrieved by the server at runtime. If neither variable nor a
+Vercel deployment origin is available, production auth links use Klasora's canonical
+`https://klasora.vercel.app` origin. Set `APP_URL` when deploying on a different domain.
+The server uses a request Origin only when it exactly
 matches a configured app origin or Vercel deployment URL. If Origin is absent, it accepts
 a Host only when its hostname matches one of those configured origins; it never trusts
 arbitrary Host or forwarded-host headers. Otherwise it falls back to the configured URL.

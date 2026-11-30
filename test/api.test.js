@@ -118,6 +118,13 @@ test('uses the Vercel production URL as the fallback when no app URL is configur
   assert.equal(getAuthRedirectUrl(null, '/', env), 'https://klasora.vercel.app/');
 });
 
+test('uses the canonical Klasora origin when production has no app URL configuration', () => {
+  assert.equal(
+    getAuthRedirectUrl(null, '/?reset=1', { NODE_ENV: 'production' }),
+    'https://klasora.vercel.app/?reset=1'
+  );
+});
+
 test('never uses a localhost app URL in production when Vercel provides its public origin', () => {
   const env = {
     NODE_ENV: 'production',
