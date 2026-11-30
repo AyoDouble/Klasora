@@ -13,6 +13,7 @@ const multer     = require('multer');
 const webpush    = require('web-push');
 const { getAuthRedirectUrl } = require('./auth-redirect');
 const { createCommunityPostHandlers, inspectCommunityPostSchema } = require('./community-posts');
+const { lookupUserByEmail, normalizeEmail } = require('./user-directory');
 const {
   MAX_CHAT_UPLOAD_BYTES,
   MAX_COURSE_UPLOAD_BYTES,
@@ -577,7 +578,22 @@ app.post('/api/auth/update-password', async (req, res) => {
 });
 
 app.get('/api/me',             auth, async (req, res) => { const u = await User.findById(req.userId); res.json(safeUser(u)); });
-app.get('/api/users/search',   auth, async (req, res) => { const u = await User.findOne({ email: req.query.email?.toLowerCase() }); if (!u) return res.status(404).json({ error: 'No Klasora user with that email' }); res.json(safeUser(u)); });
+app.get('/api/users/search', auth, async (req, res) => {
+  const email = normalizeEmail(req.query.email);
+  if (!email || email.length > 254 || !emailPattern.test(email)) {
+    return res.status(400).json({ error: 'Enter a valid email address' });
+  }
+  if (!supabase) return res.status(503).json({ error: 'User search is unavailable because Supabase is not configured on the backend.' });
+
+  const user = await lookupUserByEmail({
+    email,
+    User,
+    supabase,
+    resolveAuthUsers: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY)
+  });
+  if (!user) return res.status(404).json({ error: 'No Klasora user with that email. Confirm the account email and sign in to Klasora at least once.' });
+  res.json(safeUser(user));
+});
 
 app.patch('/api/me/theme', auth, async (req, res) => {
   const u = await User.findByIdAndUpdate(req.userId, { theme: req.body.theme }, { new: true });
