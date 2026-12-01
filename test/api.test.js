@@ -297,7 +297,9 @@ test('serves a bundled Supabase browser client and Vercel API entry point', asyn
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'api', 'index.js')), true);
   const vercel = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'vercel.json'), 'utf8'));
   assert.equal(vercel.buildCommand, 'npm run build');
-  assert.equal(vercel.builds[0].src, 'api/index.js');
+  assert.equal(Object.prototype.hasOwnProperty.call(vercel, 'builds'), false);
+  assert.equal(vercel.functions['api/index.js'].includeFiles, 'public/**');
+  assert.equal(vercel.routes[0].dest, '/api/index.js');
 });
 
 test('explains that Supabase is required when live realtime configuration is missing', async () => {
