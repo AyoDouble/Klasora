@@ -51,7 +51,7 @@ Klasora is a real-time student social and study app built for university student
 | Layer | Technology |
 |---|---|
 | **Backend** | Node.js + Express.js |
-| **Real-time** | Socket.io |
+| **Real-time** | Supabase Realtime |
 | **Database** | Supabase (PostgreSQL) |
 | **Auth** | Supabase Auth + application JWT |
 | **File Uploads** | Multer + private Supabase Storage |
@@ -59,7 +59,7 @@ Klasora is a real-time student social and study app built for university student
 | **Push Notifications** | Web Push (VAPID) |
 | **AI Assistant** | Groq API |
 | **Frontend** | Vanilla HTML, CSS, JavaScript |
-| **Hosting** | Railway |
+| **Hosting** | Vercel (API and frontend) |
 
 ---
 
@@ -68,7 +68,7 @@ Klasora is a real-time student social and study app built for university student
 ### Prerequisites
 - [Node.js](https://nodejs.org) v22 or higher (required for the Supabase Realtime WebSocket transport)
 - A [Supabase](https://supabase.com) account with a new project
-- A [Railway](https://railway.app) account (for deployment)
+- A [Vercel](https://vercel.com) account (for deployment)
 
 ### 1. Clone the repo
 ```bash
@@ -116,8 +116,8 @@ Copy-Item .env.example .env
 ```
 On macOS or Linux, use `cp .env.example .env`.
 
-Open `.env` and replace the example values with credentials from your Supabase project's
-**Project Settings → API**. Keep the service-role key private and never commit `.env`.
+Open `.env` and set credentials from your Supabase project's
+**Project Settings → API Keys**. Keep the secret key private and never commit `.env`.
 Generate a new JWT secret locally with Node.js:
 ```powershell
 node -p "require('node:crypto').randomBytes(48).toString('base64url')"
@@ -125,15 +125,15 @@ node -p "require('node:crypto').randomBytes(48).toString('base64url')"
 Copy the printed value into `JWT_SECRET` in `.env`. Generate your own value; it must
 contain at least 32 characters. The placeholder in `.env.example` is not a usable secret.
 
-The application requires `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and
-`SUPABASE_SERVICE_ROLE_KEY` for sign-in and database-backed features. Replace all three
-Supabase placeholders before starting the app; the service-role key must remain server-side.
+The application requires `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, and
+`SUPABASE_SECRET_KEY` for sign-in and database-backed features. Replace all three
+Supabase placeholders before starting the app; the secret key must remain server-side.
 
 The following variables are required:
 ```bash
 SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
-SUPABASE_ANON_KEY=your_supabase_anon_key
+SUPABASE_SECRET_KEY=your_supabase_secret_key
+SUPABASE_PUBLISHABLE_KEY=your_supabase_publishable_key
 APP_URL=http://localhost:3000
 JWT_SECRET=replace_with_your_generated_secret
 PORT=3000
@@ -157,123 +157,55 @@ npm run dev
 
 Open your browser and go to **http://localhost:3000**.
 
-## Deploy to Railway
-
-1. Push your code to **GitHub**
-2. Go to **[railway.app](https://railway.app)** and sign in with GitHub
-3. Click **New Project**, then **Deploy from GitHub repo**
-4. Select your **meno-app** repository
-5. Click the app card, then open the **Variables** tab
-6. Add your environment variables:
-   - `SUPABASE_URL`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-   - `SUPABASE_ANON_KEY`
-   - `APP_URL`
-   - `JWT_SECRET`
-7. Go to **Settings**, then **Domains**, then **Generate Domain**
-8. Your app is live.
-
-For a Vercel frontend with live chat, deploy this same repository as a Railway backend
-and use its HTTPS domain as `PUBLIC_BACKEND_URL` in Vercel. Set `APP_URL` on Railway
-to the Vercel frontend origin. Leave `PUBLIC_BACKEND_URL` empty on Railway.
-
 ## Deploy to Vercel
 
-Vercel detects the Express app exported from the root `server.js` and serves it as a
-Function; no `vercel.json` rewrite is needed. Files in `public/` are served by Vercel's
-static asset CDN. In the Vercel project, keep the repository root as the **Root
-Directory** and use the **Express** framework preset (or automatic detection). For a
-single-host deployment, add the required server-side variables under
-**Settings → Environment Variables** for each environment you deploy:
+1. Import the GitHub repository into Vercel. Keep the repository root as the **Root
+   Directory** and use the repository's `vercel.json`; the build script bundles the
+   Supabase browser client and the Express API is deployed as a Vercel Function.
+2. In Vercel **Settings → Environment Variables**, set `SUPABASE_URL`,
+   `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, and `JWT_SECRET` for Production.
+   `JWT_SECRET` must be a private random value of at least 32 characters. Keep the
+   secret key server-only; never expose it through a `NEXT_PUBLIC_` variable or
+   frontend configuration. Add `APP_URL=https://klasora.vercel.app` (or your custom
+   domain) for auth redirects. Do not set `PORT`.
+3. If this Supabase project already backs the current production app, its database and
+   files stay in place; no database or object-storage transfer is needed. Apply any
+   outstanding changes from `supabase/schema.sql` in the Supabase Dashboard's **SQL
+   Editor**. The schema includes the private Realtime authorization policies required
+   for room membership and community events. In **Realtime → Settings**, disable
+   **Allow public access** so those private-channel policies are enforced. Do not reset
+   the project or replace its existing data.
+4. In Supabase **Authentication → URL Configuration**, set the Site URL to your Vercel
+   production origin and add it to Redirect URLs (for example
+   `https://klasora.vercel.app/**`). Add local and preview origins only when needed.
+   Ensure confirmation and password-reset email templates use
+   `{{ .ConfirmationURL }}`.
+5. Add `GROQ_API_KEY` only if AI features are enabled. Push notifications are optional;
+   configure a matching `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` pair, plus optional
+   `VAPID_EMAIL`, if they are enabled. Redeploy after changing environment variables.
 
-- `SUPABASE_URL`
-- `SUPABASE_SERVICE_ROLE_KEY`
-- `SUPABASE_ANON_KEY`
-- `JWT_SECRET` — a private random value of at least 32 characters
-- `APP_URL` — the production site URL, such as `https://klasora.vercel.app`
-- `PUBLIC_BACKEND_URL` — set this to the Railway backend's HTTPS origin when using
-  Railway for the API and Socket.IO; leave empty for a single-host deployment
-- `PUBLIC_APP_URL` (optional) — explicitly trusted public app origin; takes precedence
-  over `APP_URL`. `SITE_URL` and `SUPABASE_SITE_URL` are also accepted as fallbacks.
-
-`JWT_SECRET` is required at startup; without it, the function fails before serving any
-request. Do not set `PORT` on Vercel. Add `GROQ_API_KEY` only if AI features are needed.
-Push notifications are optional; if enabled, configure a matching
-`VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY` pair and optional `VAPID_EMAIL`. Never put secret
-values in source control or support messages. Redeploy after changing environment
-variables.
-
-Set `APP_URL=https://klasora.vercel.app` on the Railway backend (and in Vercel for
-Production and Preview environments), or set `PUBLIC_APP_URL` to the intended public
-origin. These variables provide an explicit redirect URL to Supabase; Supabase's
-Dashboard Site URL is not retrieved by the server at runtime. If neither variable nor a
-Vercel deployment origin is available, production auth links use Klasora's canonical
-`https://klasora.vercel.app` origin. Set `APP_URL` when deploying on a different domain.
-The server uses a request Origin only when it exactly
-matches a configured app origin or Vercel deployment URL. If Origin is absent, it accepts
-a Host only when its hostname matches one of those configured origins; it never trusts
-arbitrary Host or forwarded-host headers. Otherwise it falls back to the configured URL.
-In production, auth-link generation fails rather than falling back to localhost when no
-public URL is configured.
-
-For the split Vercel/Railway deployment below, configure `JWT_SECRET` and
-`PUBLIC_BACKEND_URL` on Vercel; keep the Supabase keys and `APP_URL` on Railway.
-
-### Keep the Vercel frontend and host chat on Railway
-
-Vercel Functions cannot keep the Socket.IO connection alive. To use Vercel for the
-frontend while keeping chat, presence, calls, and API requests available:
-
-1. Apply the latest `supabase/schema.sql` in the Supabase SQL Editor, then deploy the repository to Railway and generate a public HTTPS domain.
-2. Set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `JWT_SECRET`,
-   and `APP_URL=https://klasora.vercel.app` on Railway. Use the same `JWT_SECRET` on
-   both hosts.
-3. Set `PUBLIC_BACKEND_URL` on Vercel to the Railway origin only, for example
-   `https://klasora-production.up.railway.app` (no path). Also set `JWT_SECRET` on
-   Vercel because the Express function needs it to start and serve the frontend
-   configuration.
-4. Keep Supabase service-role credentials on Railway; the Vercel frontend reads the
-   public backend origin from `/api/config` and sends authenticated API and Socket.IO
-   traffic to Railway. The shared community feed also needs the new tables from the
-   schema migration. Redeploy both services after configuration changes.
-5. In Supabase **Authentication → URL Configuration**, keep the Vercel URL as the Site
-   URL and allow it in Redirect URLs. Confirm the email templates use
-   `{{ .ConfirmationURL }}` and verify registration and password reset from the deployed
-   frontend.
-
-Chat history and live delivery are separate paths: the authenticated
-`GET /api/messages/:roomId` endpoint loads saved history, while Socket.IO delivers new
-messages, presence, typing, and calls. Both use the signed-in user's JWT, and the server
-checks conversation membership. On Vercel, an empty `PUBLIC_BACKEND_URL` means the
-frontend sends history requests to its own API function, which can serve them only if its
-database settings are configured; live chat cannot connect. In the recommended split
-deployment, where Supabase credentials stay on Railway, chat history and sends are
-unavailable until the Railway origin is configured. Message drafts remain in the
-composer until the backend acknowledges storage. Verify the public, non-secret
-`/api/config` response on Vercel reports the Railway `backendUrl` and
-`realtimeAvailable: true`. If not, add or correct the Vercel variable and redeploy.
-The API and Socket.IO CORS policy allows cross-origin requests for this split-host
-setup; CORS is not an access-control boundary, so keep JWT authentication and
-server-side membership checks enabled.
-
-In the Supabase Dashboard, set Authentication → URL Configuration → Site URL to
-`https://klasora.vercel.app`. Add `https://klasora.vercel.app/**` and, for local
-development, `http://localhost:3000/**` to Redirect URLs. Add an exact Vercel preview
-URL or a team-scoped pattern such as `https://*-YOUR_TEAM_SLUG.vercel.app/**` only if
-preview auth is needed. Ensure confirmation and password-reset email templates link
-through Supabase's `{{ .ConfirmationURL }}` instead of hard-coding localhost.
-Vercel Functions do not provide persistent WebSocket connections, so Socket.IO live
-chat/presence/call features require a separate WebSocket-capable host.
+The same-origin Vercel API handles database-backed requests; Supabase Realtime carries
+chat, presence, typing, and WebRTC call signaling. Vercel does not need a separate
+Socket.IO host. Verify registration/login, chat history and delivery, room membership,
+calls, feed events, uploads, and notifications on the deployed site before retiring the
+old Railway service. Keep Railway available as a rollback option until those checks
+pass; retiring the service itself is a manual dashboard action and is not performed by
+this code change.
 
 ## Project structure
 
 ```
 meno-app/
-├── server.js          ← Node.js backend (API + Socket.io)
+├── server.js          ← Node.js backend (API)
+├── api/index.js       ← Vercel Function entry point
+├── vercel.json        ← Vercel routing and build configuration
 ├── package.json       ← Dependencies
 ├── .env.example       ← Environment variables template
 ├── supabase/
-│   └── schema.sql     ← Supabase database schema
+│   └── schema.sql     ← Supabase database and Realtime policies
+├── supabase-realtime.js ← Server-side Realtime publisher
+├── scripts/
+│   └── build-browser.js
 ├── .gitignore
 └── public/
     ├── index.html     ← Full frontend (HTML + CSS + JS)
@@ -288,10 +220,9 @@ existing Klasora users by email from the course management flow.
 | Variable | Required | Description |
 |---|---|---|
 | `SUPABASE_URL` | Yes | Supabase project URL |
-| `SUPABASE_SERVICE_ROLE_KEY` | Yes | Server-side key for database access |
-| `SUPABASE_ANON_KEY` | Yes | Public anon key for browser/client access |
+| `SUPABASE_SECRET_KEY` | Yes | Server-only secret key for database access |
+| `SUPABASE_PUBLISHABLE_KEY` | Yes | Public key for browser/client access |
 | `APP_URL` | Production | Public application URL used for verification, OAuth, and password reset links; local default is `http://localhost:3000` |
-| `PUBLIC_BACKEND_URL` | No | Optional HTTPS origin for a separate API and Socket.IO backend; set on Vercel for a Railway backend |
 | `PUBLIC_APP_URL` | No | Optional explicitly trusted public origin; takes precedence over `APP_URL` |
 | `SITE_URL`, `SUPABASE_SITE_URL` | No | Optional public-origin fallback values |
 | `JWT_SECRET` | Yes | Private cryptographically random secret, at least 32 characters |

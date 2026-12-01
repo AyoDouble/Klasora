@@ -14,6 +14,7 @@
 <script src="/timer-sound.js"></script>
 <script src="/academic-profile-fields.js"></script>
 <script src="/ui-refresh.js"></script>
+<script src="/supabase.js"></script>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Outfit:wght@400;600;700;800&display=swap');
 
@@ -880,11 +881,10 @@ const EMOJIS = [
   { icon:'book-open', value:'📚' }, { icon:'sparkles', value:'✨' }, { icon:'dumbbell', value:'💪' }
 ];
 const CLIQUE_ICONS = ['book-open','gamepad-2','basketball','music-2','laptop','palette','circle-dot','pizza','plane','drama','microscope','camera','dumbbell','target','lightbulb'];
-let SERVER_URL      = '';
-let REALTIME_AVAILABLE = true;
+let REALTIME_AVAILABLE = false;
 
 let authStorage=sessionStorage.getItem('meno_token')?sessionStorage:localStorage;
-let socket=null, socketClientPromise=null, socketConnectionNoticeShown=false, token=authStorage.getItem('meno_token')||null, myUser=JSON.parse(authStorage.getItem('meno_user')||'null');
+let supabaseClient=null, realtimeChannels=new Map(), realtimeConnectionNoticeShown=false, token=authStorage.getItem('meno_token')||null, myUser=JSON.parse(authStorage.getItem('meno_user')||'null');
 let pendingAttachment=null, pendingAttachmentPreviewUrl=null;
 let mediaRecorder=null, recordingStream=null, voiceChunks=[], pendingVoiceBlob=null, voicePreviewUrl=null, discardVoiceRecording=false;
 let activeId=null, activeType=null, activeRoomId=null;
@@ -895,13 +895,17 @@ let selCliqueEmoji=CLIQUE_ICONS[0];
 let typTimer=null, typingUsers={};
 let aiVisible=false;
 
-function persistAuthSession(nextToken,nextUser,remember=true){
+function persistAuthSession(nextToken,nextUser,supabaseSession,remember=true){
   authStorage=remember?localStorage:sessionStorage;
   const otherStorage=remember?sessionStorage:localStorage;
   otherStorage.removeItem('meno_token');
   otherStorage.removeItem('meno_user');
+  otherStorage.removeItem('meno_supabase_session');
   authStorage.setItem('meno_token',nextToken);
   authStorage.setItem('meno_user',JSON.stringify(nextUser));
+  if(supabaseSession?.access_token&&supabaseSession?.refresh_token){
+    authStorage.setItem('meno_supabase_session',JSON.stringify(supabaseSession));
+  }
 }
 function persistAuthUser(user){
   if(token) authStorage.setItem('meno_user',JSON.stringify(user));
@@ -919,14 +923,25 @@ async function init() {
   try{
     const response=await fetch('/api/config',{cache:'no-store'});
     const config=await response.json();
-    if(!response.ok||typeof config.backendUrl!=='string') throw new Error('Backend configuration is unavailable');
-    SERVER_URL=config.backendUrl.replace(/\/+$/,'');
-    REALTIME_AVAILABLE=config.realtimeAvailable!==false;
+    if(!response.ok||typeof config.supabaseUrl!=='string'||typeof config.supabaseAnonKey!=='string') throw new Error('Supabase configuration is unavailable');
+    if(config.supabaseUrl&&config.supabaseAnonKey&&window.supabase?.createClient){
+      supabaseClient=window.supabase.createClient(config.supabaseUrl,config.supabaseAnonKey);
+    }
+    REALTIME_AVAILABLE=Boolean(supabaseClient&&config.realtimeAvailable);
+    if(supabaseClient&&authStorage.getItem('meno_supabase_session')){
+      try{
+        const session=JSON.parse(authStorage.getItem('meno_supabase_session'));
+        const {error}=await supabaseClient.auth.setSession(session);
+        if(error) throw error;
+      }catch(error){
+        console.error('Supabase session restore failed:',error);
+        authStorage.removeItem('meno_supabase_session');
+      }
+    }
   }catch(error){
-    console.error('Backend configuration unavailable:',error);
-    SERVER_URL='';
+    console.error('Supabase configuration unavailable:',error);
     REALTIME_AVAILABLE=false;
-    showToast('⚠️','Chat server configuration unavailable','Using this site’s API; real-time chat may not connect.');
+    showToast('⚠️','Supabase configuration unavailable','The API and live chat may not connect.');
   }
   applyTheme(localStorage.getItem('meno_theme')||'dark');
   if(location.search.includes('reset=1')){ showAuth(); showResetPassword(); return; }
@@ -934,9 +949,10 @@ async function init() {
   const oauthAccessToken=oauthParams.get('access_token');
   if(oauthAccessToken){
     try{
-      const d=await api('/api/auth/sync','POST',{accessToken:oauthAccessToken});
+      const d=await api('/api/auth/sync','POST',{accessToken:oauthAccessToken,refreshToken:oauthParams.get('refresh_token')});
       token=d.token; myUser=d.user;
-      persistAuthSession(token,myUser);
+      persistAuthSession(token,myUser,d.supabaseSession);
+      await applySupabaseSession(d.supabaseSession);
       history.replaceState(null,'',location.pathname);
       showApp();
       return;
@@ -955,7 +971,25 @@ async function api(path, method='GET', body=null){
   if(!res.ok) throw new Error(data.error||'Request failed');
   return data;
 }
-function apiUrl(path){return `${SERVER_URL}${path}`;}
+function apiUrl(path){return path;}
+async function uploadToSupabase(file,purpose,details={}){
+  if(!supabaseClient)throw new Error('Supabase Storage is not configured');
+  const prepared=await api('/api/uploads/prepare','POST',{
+    purpose,name:file.name||'voice-note.webm',size:file.size,...details
+  });
+  const {error}=await supabaseClient.storage.from(prepared.bucket)
+    .uploadToSignedUrl(prepared.path,prepared.token,file,{contentType:file.type||'application/octet-stream'});
+  if(error)throw new Error(error.message||'The file could not be uploaded to storage');
+  return api('/api/uploads/complete','POST',{ticketId:prepared.ticketId});
+}
+async function applySupabaseSession(session){
+  if(!session?.access_token||!session?.refresh_token||!supabaseClient)return false;
+  const {data,error}=await supabaseClient.auth.setSession(session);
+  if(error)throw error;
+  const savedSession={access_token:data.session.access_token,refresh_token:data.session.refresh_token};
+  authStorage.setItem('meno_supabase_session',JSON.stringify(savedSession));
+  return true;
+}
 
 // ── AUTH ──────────────────────────────────────────────────────
 function switchTab(t){
@@ -1023,7 +1057,7 @@ async function doLogin(){
   const email=document.getElementById('lEmail').value.trim(), password=document.getElementById('lPass').value;
   const err=document.getElementById('lErr'), btn=document.getElementById('loginBtn');
   err.style.display='none'; btn.disabled=true; btn.textContent='Signing in…';
-  try{ const d=await api('/api/login','POST',{email,password}); token=d.token; myUser=d.user; persistAuthSession(token,myUser,document.getElementById('rememberMe').checked); showApp(); }
+  try{ const d=await api('/api/login','POST',{email,password}); token=d.token; myUser=d.user; persistAuthSession(token,myUser,d.supabaseSession,document.getElementById('rememberMe').checked); await applySupabaseSession(d.supabaseSession); showApp(); }
   catch(e){ err.textContent=e.message; err.style.display='block'; }
   finally{ btn.disabled=false; btn.textContent='Login'; }
 }
@@ -1059,13 +1093,13 @@ async function doRegister(){
     if(d.needsVerification){
       err.textContent=d.message; err.style.display='block'; return;
     }
-    token=d.token; myUser=d.user; persistAuthSession(token,myUser); showApp();
+    token=d.token; myUser=d.user; persistAuthSession(token,myUser,d.supabaseSession); await applySupabaseSession(d.supabaseSession); showApp();
   }
   catch(e){ err.textContent=e.message; err.style.display='block'; }
   finally{ btn.disabled=false; btn.textContent='Sign up'; }
 }
-function clearAuth(){ token=null; myUser=null; localStorage.removeItem('meno_token'); localStorage.removeItem('meno_user'); sessionStorage.removeItem('meno_token'); sessionStorage.removeItem('meno_user'); }
-function doLogout(){ if(socket)socket.disconnect(); window.KlasoraRefresh?.close(); clearAuth(); document.getElementById('appScreen').classList.remove('show'); showAuth(); }
+function clearAuth(){ token=null; myUser=null; localStorage.removeItem('meno_token'); localStorage.removeItem('meno_user'); localStorage.removeItem('meno_supabase_session'); sessionStorage.removeItem('meno_token'); sessionStorage.removeItem('meno_user'); sessionStorage.removeItem('meno_supabase_session'); }
+function doLogout(){ realtimeChannels.forEach(channel=>supabaseClient?.removeChannel(channel)); realtimeChannels.clear(); supabaseClient?.auth.signOut().catch(error=>console.error('Supabase sign-out failed:',error)); window.KlasoraRefresh?.close(); clearAuth(); document.getElementById('appScreen').classList.remove('show'); showAuth(); }
 function showAuth(){
   document.getElementById('authScreen').style.display='';
   document.getElementById('appScreen').classList.remove('show');
@@ -1094,7 +1128,7 @@ function showApp(){
   document.getElementById('appScreen').classList.add('show');
   applyTheme(myUser.theme||localStorage.getItem('meno_theme')||'dark');
   renderMyProfile(); buildEp(); buildCliqueEmojiGrid();
-  connectSocket(); loadList();
+  connectRealtime(); loadList();
   setupPushNotifications();
   window.KlasoraBridge={
     api,
@@ -1178,57 +1212,54 @@ function renderMyProfile(){
   document.getElementById('myHandle').textContent=myUser.email;
 }
 
-// ── SOCKET ────────────────────────────────────────────────────
-function loadSocketClient(){
-  if(typeof io==='function')return Promise.resolve();
-  if(socketClientPromise)return socketClientPromise;
-  socketClientPromise=new Promise((resolve,reject)=>{
-    const script=document.createElement('script');
-    script.src=apiUrl('/socket.io/socket.io.js');
-    script.async=true;
-    script.onload=()=>{
-      if(typeof io==='function'){resolve();return;}
-      socketClientPromise=null;
-      reject(new Error('The chat server did not provide its realtime client.'));
-    };
-    script.onerror=()=>{
-      socketClientPromise=null;
-      reject(new Error('The realtime chat client could not be loaded.'));
-    };
-    document.head.appendChild(script);
-  });
-  return socketClientPromise;
+// ── SUPABASE REALTIME ──────────────────────────────────────────
+async function connectRealtime(){
+  if(!REALTIME_AVAILABLE||!supabaseClient){
+    if(!realtimeConnectionNoticeShown) showToast('⚠️','Live features unavailable','Configure Supabase URL and anon key in Vercel, then sign in again.');
+    realtimeConnectionNoticeShown=true;
+    return;
+  }
+  const session=await supabaseClient.auth.getSession();
+  if(!session.data.session){
+    if(!realtimeConnectionNoticeShown) showToast('ℹ️','Refresh your sign-in','Sign out and sign in again to enable Supabase live chat.');
+    realtimeConnectionNoticeShown=true;
+    return;
+  }
+  realtimeConnectionNoticeShown=false;
+  await Promise.all(['dms','cliques','courses'].map(async kind=>{
+    try{
+      const rooms=await api(`/api/${kind}`);
+      for(const room of rooms){
+        const roomId=kind==='cliques'?room._id:room.roomId;
+        if(roomId) subscribeRealtimeRoom(roomId);
+      }
+    }catch(error){console.error(`Could not subscribe to ${kind} realtime:`,error);}
+  }));
+  subscribeGlobalRealtime();
 }
-async function connectSocket(){
-  if(!REALTIME_AVAILABLE){
-    if(!socketConnectionNoticeShown) showToast('⚠️','Live chat unavailable','Set PUBLIC_BACKEND_URL in Vercel to the public Railway HTTPS origin.');
-    socketConnectionNoticeShown=true;
-    return;
-  }
-  try{await loadSocketClient();}
-  catch(error){
-    console.error('Realtime chat client unavailable:',error);
-    showToast('⚠️','Live chat unavailable','Could not load the chat client from the configured backend.');
-    return;
-  }
-  if(socket) socket.disconnect();
-  socket=io(SERVER_URL,{auth:{token}});
-  socket.on('connect',()=>{
-    if(socketConnectionNoticeShown) showToast('✅','Chat connection restored','Live messages are available again.');
-    socketConnectionNoticeShown=false;
+function subscribeGlobalRealtime(){
+  if(!supabaseClient||realtimeChannels.has('app:global'))return;
+  const channel=supabaseClient.channel('app:global',{config:{private:true,broadcast:{self:false}}});
+  ['post_created','post_comment_created','post_reaction_changed'].forEach(eventName=>{
+    channel.on('broadcast',{event:eventName},({payload})=>window.KlasoraRefresh?.handlePostEvent(eventName,payload));
   });
-  socket.on('connect_error',error=>{
-    console.error('Realtime chat connection failed:',error);
-    if(socketConnectionNoticeShown) return;
-    socketConnectionNoticeShown=true;
-    const unauthorized=/unauthorized|authentication/i.test(error?.message||'');
-    showToast('⚠️',unauthorized?'Chat authentication failed':'Live chat unavailable',
-      unauthorized?'Your session could not be verified. Sign out and sign in again.':'The chat server is disconnected. Messages and calls may not work.');
+  realtimeChannels.set('app:global',channel);
+  channel.subscribe(status=>{
+    if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'){
+      console.error('Supabase community realtime subscription failed:',status);
+    }
   });
-  socket.on('new_message', msg=>{
+}
+function subscribeRealtimeRoom(roomId){
+  if(!supabaseClient||realtimeChannels.has(String(roomId)))return;
+  const key=String(myUser._id);
+  const channel=supabaseClient.channel(`room:${roomId}`,{
+    config:{private:true,broadcast:{self:false},presence:{key}}
+  });
+  channel.on('broadcast',{event:'new_message'},({payload:msg})=>{
     if(msg.roomId===activeRoomId){
       appendMessage(msg);
-      socket.emit('mark_room_read',{roomId:msg.roomId});
+      api(`/api/messages/${encodeURIComponent(msg.roomId)}/read`,'PATCH').catch(error=>console.error('Could not mark messages read:',error));
     }else if(msg.senderId!==myUser._id){
       window.KlasoraRefresh?.notifyChat(msg.roomId,msg.senderName);
       notifyBrowserAlert('New message',`${msg.senderName||'Someone'} sent you a message.`,`/?roomId=${encodeURIComponent(msg.roomId)}`);
@@ -1236,29 +1267,75 @@ async function connectSocket(){
     }
     updateListPreview(msg.roomId,msg.text||msg.fileName||'File');
   });
-  socket.on('message_updated', msg=>{ if(msg.roomId===activeRoomId){ const b=document.querySelector(`[data-msgid="${msg._id}"]`); if(b) refreshReactions(b,msg); } });
-  socket.on('message_deleted', ({msgId,roomId})=>{ if(roomId===activeRoomId) removeMessage(msgId); });
-  socket.on('message_status', ({msgId,status,deliveredAt,readBy})=>updateMessageStatus(msgId,status,deliveredAt,readBy));
-  ['post_created','post_comment_created','post_reaction_changed'].forEach(eventName=>{
-    socket.on(eventName,payload=>window.KlasoraRefresh?.handlePostEvent(eventName,payload));
+  channel.on('broadcast',{event:'message_updated'},({payload:msg})=>{
+    if(msg.roomId===activeRoomId){const bubble=document.querySelector(`[data-msgid="${msg._id}"]`);if(bubble)refreshReactions(bubble,msg);}
   });
-  socket.on('presence', ({userId,online})=>{ document.querySelectorAll(`[data-pres="${userId}"]`).forEach(d=>d.className='av-dot '+(online?'dot-on':'dot-off')); if(activeType==='dm'){ const item=allItems.find(x=>x._id===activeId); if(item){ const o=getOther(item); if(o?._id===userId) document.getElementById('chSub').textContent=online?'● Online':'○ Offline'; } } });
-  socket.on('typing', ({roomId,userId,isTyping})=>{ if(roomId!==activeRoomId||userId===myUser._id)return; typingUsers[userId]=isTyping; const activeTyping=Object.entries(typingUsers).filter(([id,typing])=>typing&&id!==myUser._id).map(([id])=>typingUserName(id)); const any=activeTyping.length>0; document.getElementById('typInd').style.display=any?'flex':'none'; if(any)document.getElementById('typTxt').textContent=activeTyping.length===1?`${activeTyping[0]} is typing…`:`${activeTyping.length} people are typing…`; });
-  // WebRTC signaling
-  socket.on('call_offer',  d=>handleIncomingCall(d));
-  socket.on('call_answer', async d=>{ if(pc){await pc.setRemoteDescription(new RTCSessionDescription(d.answer)); markCallConnected();} });
-  socket.on('call_ice',    d=>{ if(pc) pc.addIceCandidate(new RTCIceCandidate(d.candidate)).catch(()=>{}); });
-  socket.on('call_end',    d=>{
-    const missed=d?.missed&&callDirection==='incoming'&&callPeer===d.from;
+  channel.on('broadcast',{event:'message_deleted'},({payload})=>{
+    if(payload.roomId===activeRoomId)removeMessage(payload.msgId);
+  });
+  channel.on('broadcast',{event:'message_status'},({payload})=>
+    updateMessageStatus(payload.msgId,payload.status,payload.deliveredAt,payload.readBy));
+  channel.on('broadcast',{event:'typing'},({payload})=>handleTypingEvent(payload));
+  channel.on('broadcast',{event:'call_offer'},({payload})=>{
+    if(payload.to===myUser._id&&!callPeer&&!pc)handleIncomingCall(payload);
+  });
+  channel.on('broadcast',{event:'call_answer'},async({payload})=>{
+    if(payload.to===myUser._id&&payload.roomId===callRoomId&&pc){
+      await pc.setRemoteDescription(new RTCSessionDescription(payload.answer));markCallConnected();
+    }
+  });
+  channel.on('broadcast',{event:'call_ice'},({payload})=>{
+    if(payload.to===myUser._id&&payload.roomId===callRoomId&&pc)pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(()=>{});
+  });
+  channel.on('broadcast',{event:'call_end'},({payload})=>{
+    if(payload.to!==myUser._id||payload.roomId!==callRoomId)return;
+    const missed=payload.missed&&callDirection==='incoming'&&callPeer===payload.from;
     const missedName=callPeerName;
     endCall(false,callConnectedAt?'ended':callDirection==='incoming'?'missed':'cancelled');
     if(missed){
       window.KlasoraRefresh?.notifyMissedCall(missedName);
       notifyBrowserAlert('Missed call',`${missedName||'A Klasora member'} tried to reach you.`,'/?calls=1');
-      if(!window.KlasoraRefresh) showToast('☎','Missed call',`From ${missedName||'a Klasora member'}`);
+      if(!window.KlasoraRefresh)showToast('☎','Missed call',`From ${missedName||'a Klasora member'}`);
     }
   });
-  socket.on('call_reject', ()=>{ endCall(false,'declined'); showToast('📵','Call declined',''); });
+  channel.on('broadcast',{event:'call_reject'},({payload})=>{
+    if(payload.to===myUser._id&&payload.roomId===callRoomId){endCall(false,'declined');showToast('📵','Call declined','');}
+  });
+  channel.on('presence',{event:'sync'},()=>{
+    const onlineIds=new Set(Object.values(channel.presenceState()).flat().map(presence=>String(presence.userId)));
+    const roomItem=allItems.find(item=>item.roomId===roomId||item._id===roomId);
+    for(const member of roomItem?.members||[]){
+      const memberId=String(member._id||member.id);
+      document.querySelectorAll(`[data-pres="${memberId}"]`).forEach(dot=>dot.className=`av-dot ${onlineIds.has(memberId)?'dot-on':'dot-off'}`);
+      if(activeType==='dm'&&getOther(roomItem)?._id===memberId){
+        document.getElementById('chSub').textContent=onlineIds.has(memberId)?'● Online':'○ Offline';
+      }
+    }
+  });
+  realtimeChannels.set(String(roomId),channel);
+  channel.subscribe(async status=>{
+    if(status==='SUBSCRIBED'){
+      await channel.track({userId:key,name:myUser.name});
+      if(realtimeConnectionNoticeShown){realtimeConnectionNoticeShown=false;showToast('✅','Live chat connected','Messages and calls are available.');}
+    }else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'){
+      console.error(`Supabase realtime room ${roomId} failed:`,status);
+      if(!realtimeConnectionNoticeShown){realtimeConnectionNoticeShown=true;showToast('⚠️','Live chat unavailable','Check Supabase Realtime and room access policies.');}
+    }
+  });
+}
+async function emitRealtimeEvent(event,payload){
+  const channel=realtimeChannels.get(String(payload?.roomId||''));
+  if(!channel)throw new Error('Realtime room is not connected yet');
+  const status=await channel.send({type:'broadcast',event,payload:{...payload,from:myUser._id}});
+  if(status!=='ok')throw new Error('Supabase could not send the live event');
+}
+function handleTypingEvent({roomId,userId,isTyping}){
+  if(roomId!==activeRoomId||userId===myUser._id)return;
+  typingUsers[userId]=isTyping;
+  const activeTyping=Object.entries(typingUsers).filter(([id,typing])=>typing&&id!==myUser._id).map(([id])=>typingUserName(id));
+  const any=activeTyping.length>0;
+  document.getElementById('typInd').style.display=any?'flex':'none';
+  if(any)document.getElementById('typTxt').textContent=activeTyping.length===1?`${activeTyping[0]} is typing…`:`${activeTyping.length} people are typing…`;
 }
 
 // ── NAV TABS ──────────────────────────────────────────────────
@@ -1406,9 +1483,9 @@ async function openChat(item){
   }
   renderWorkspaceDetails(item);
   document.getElementById('typInd').style.display='none';
-  socket?.emit('join_room',activeRoomId);
+  subscribeRealtimeRoom(activeRoomId);
   document.getElementById('messages').innerHTML=`<div class="loading-row"><div class="spinner"></div>&nbsp;Loading…</div>`;
-  try{ const msgs=await api(`/api/messages/${activeRoomId}`); if(requestId!==activeChatRequest)return; renderMsgs(msgs,item); socket?.emit('mark_room_read',{roomId:activeRoomId}); }catch{ if(requestId===activeChatRequest)document.getElementById('messages').innerHTML=`<div class="loading-row">Failed to load</div>`; }
+  try{ const msgs=await api(`/api/messages/${activeRoomId}`); if(requestId!==activeChatRequest)return; renderMsgs(msgs,item); api(`/api/messages/${encodeURIComponent(activeRoomId)}/read`,'PATCH').catch(error=>console.error('Could not mark messages read:',error)); }catch{ if(requestId===activeChatRequest)document.getElementById('messages').innerHTML=`<div class="loading-row">Failed to load</div>`; }
   renderList(allItems);
 }
 function closeMobileChat(){
@@ -1503,7 +1580,7 @@ function updateMessageStatus(msgId,status,deliveredAt,readBy){
 function sendMsg(){
   const inp=document.getElementById('msgInp'), text=inp.value.trim();
   if(!activeRoomId||(!pendingAttachment&&!pendingVoiceBlob&&!text))return;
-  if(!socket?.connected){showToast('⚠️','Live chat unavailable','Reconnect before sending; your message is still here.');return;}
+  if(!supabaseClient){showToast('⚠️','Live chat unavailable','Reconnect to Supabase before sending; your message is still here.');return;}
   if(pendingAttachment){ sendAttachment(); return; }
   if(pendingVoiceBlob){ sendVoiceNote(); return; }
   if(!text)return;
@@ -1513,20 +1590,18 @@ function sendMsg(){
   });
   stopTyping();
 }
-function emitChatMessage(message,onSuccess){
-  if(!socket?.connected){showToast('⚠️','Live chat unavailable','Reconnect before sending; your message is still here.');return;}
-  socket.timeout(10000).emit('send_message',message,(timeoutError,result)=>{
-    if(timeoutError){showToast('⚠️','Message not sent','The chat server did not confirm delivery. Your message is still here.');return;}
-    if(!result?.ok){showToast('⚠️','Message not sent',result?.error||'Please try again.');return;}
-    onSuccess?.(result);
-  });
+async function emitChatMessage(message,onSuccess){
+  try{
+    await api('/api/messages','POST',message);
+    onSuccess?.();
+  }catch(error){showToast('⚠️','Message not sent',error.message||'Please try again.');}
 }
 function onKey(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg();}}
-function onTyping(){ autoR(document.getElementById('msgInp')); if(!activeRoomId)return; socket?.emit('typing',{roomId:activeRoomId,isTyping:true}); clearTimeout(typTimer); typTimer=setTimeout(stopTyping,2000); }
-function stopTyping(){ if(!activeRoomId)return; socket?.emit('typing',{roomId:activeRoomId,isTyping:false}); }
+function onTyping(){ autoR(document.getElementById('msgInp')); if(!activeRoomId)return; emitRealtimeEvent('typing',{roomId:activeRoomId,userId:myUser._id,isTyping:true}).catch(()=>{}); clearTimeout(typTimer); typTimer=setTimeout(stopTyping,2000); }
+function stopTyping(){ if(!activeRoomId)return; emitRealtimeEvent('typing',{roomId:activeRoomId,userId:myUser._id,isTyping:false}).catch(()=>{}); }
  function typingUserName(userId){ const item=allItems.find(entry=>entry._id===activeId); const member=item?.members?.find(member=>(member._id||member.id)===userId); return member?.name||'Someone'; }
 function autoR(el){el.style.height='auto';el.style.height=Math.min(el.scrollHeight,110)+'px';}
-function doReact(msgId,emoji){socket?.emit('react',{msgId,emoji});}
+function doReact(msgId,emoji){api(`/api/messages/${encodeURIComponent(msgId)}/reactions`,'POST',{emoji}).catch(error=>showToast('⚠️','Reaction failed',error.message));}
 function toggleMessageMenu(event,button){
   event.stopPropagation();
   const menu=button.nextElementSibling;
@@ -1537,7 +1612,7 @@ function toggleMessageMenu(event,button){
 function closeMessageMenus(){document.querySelectorAll('.message-menu.show').forEach(menu=>menu.classList.remove('show'));}
 function deleteMessage(msgId){
   closeMessageMenus();
-  if(confirm('Delete this message?'))socket?.emit('delete_message',{msgId});
+  if(confirm('Delete this message?'))api(`/api/messages/${encodeURIComponent(msgId)}`,'DELETE').catch(error=>showToast('⚠️','Could not delete message',error.message));
 }
 function downloadMessageFile(url,name){
   closeMessageMenus();
@@ -1627,25 +1702,20 @@ function clearVoiceNote(){
   const button=document.getElementById('voiceBtn'); if(button)button.innerHTML=window.KlasoraIcons.markup('audio-lines');
 }
 async function sendVoiceNote(){
-  if(!pendingVoiceBlob||!activeRoomId||!socket)return;
+  if(!pendingVoiceBlob||!activeRoomId||!supabaseClient)return;
   const button=document.querySelector('#voicePreview .attachment-send'); if(button){button.disabled=true;button.textContent='Sending…';}
-  const form=new FormData(); form.append('file',pendingVoiceBlob,'voice-note.webm');
   try{
-    const res=await fetch(SERVER_URL+'/api/upload',{method:'POST',headers:{Authorization:`Bearer ${token}`},body:form});
-    const data=await res.json(); if(!res.ok)throw new Error(data.error||'Upload failed');
+    const data=await uploadToSupabase(new File([pendingVoiceBlob],'voice-note.webm',{type:pendingVoiceBlob.type||'audio/webm'}),'chat');
     emitChatMessage({roomId:activeRoomId,text:'',senderName:myUser.name,senderColor:myUser.color||'#087e7b',type:'voice',fileUrl:data.url,fileName:data.name,fileSize:data.size},clearVoiceNote);
   }catch(e){showToast('❌','Voice note failed',e.message);}
   finally{if(button){button.disabled=false;button.textContent='Send';}}
 }
 async function sendAttachment(){
-  const file=pendingAttachment; if(!file||!activeRoomId||!socket)return;
+  const file=pendingAttachment; if(!file||!activeRoomId||!supabaseClient)return;
   const caption=document.getElementById('msgInp').value.trim();
   const sendButton=document.querySelector('.attachment-send'); if(sendButton){sendButton.disabled=true;sendButton.textContent='Sending…';}
-  const form=new FormData(); form.append('file',file);
   try{
-    const res=await fetch(SERVER_URL+'/api/upload',{method:'POST',headers:{Authorization:`Bearer ${token}`},body:form});
-    const data=await res.json();
-    if(!res.ok)throw new Error(data.error||'Upload failed');
+    const data=await uploadToSupabase(file,'chat');
     emitChatMessage({roomId:activeRoomId,text:caption,senderName:myUser.name,senderColor:myUser.color||'#087e7b',type:data.isImage?'image':'file',fileUrl:data.url,fileName:data.name,fileSize:data.size},()=>{
       const input=document.getElementById('msgInp');
       if(input.value.trim()===caption){input.value='';input.style.height='auto';}
@@ -1678,7 +1748,7 @@ async function askAI(){
     const aiMsg={_id:'ai'+Date.now(),roomId:activeRoomId,senderId:'ai',senderName:'Klasora AI',senderColor:var_accent,text:data.answer,type:'ai',createdAt:new Date().toISOString(),reactions:{}};
     appendMessage(aiMsg);
     // Also send to room so others see it
-    if(activeRoomId&&socket) socket.emit('send_message',{roomId:activeRoomId,text:data.answer,senderName:'Klasora AI',senderColor:'#087e7b',type:'ai'});
+    if(activeRoomId) await api('/api/messages','POST',{roomId:activeRoomId,text:data.answer,type:'ai'});
   }catch(e){ showToast('🤖','AI error',e.message); }
   finally{ btn.disabled=false; btn.innerHTML=`Ask ${window.KlasoraIcons.markup('arrow-right')}`; }
 }
@@ -1919,7 +1989,7 @@ const ICE_SERVERS={iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun
 
 async function startCall(type){
   if(!callPeer){showToast('❌','No peer','Open a DM first');return;}
-  if(!socket?.connected){showToast('⚠️','Live chat unavailable','Reconnect before starting a call.');return;}
+  if(!realtimeChannels.has(String(activeRoomId))){showToast('⚠️','Live chat unavailable','Reconnect to Supabase before starting a call.');return;}
   callType=type; callDirection='outgoing'; callRoomId=activeRoomId;
   muted=false; speakerMuted=false; callConnectedAt=null;
   callLogId=window.KlasoraRefresh?.recordCall({userId:callPeer,name:callPeerName||'Klasora member',mode:type,direction:'outgoing',status:'calling'})||null;
@@ -1930,9 +2000,10 @@ async function startCall(type){
     pc=new RTCPeerConnection(ICE_SERVERS);
     localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
     pc.ontrack=e=>{document.getElementById('remoteVideo').srcObject=e.streams[0];};
-    pc.onicecandidate=e=>{if(e.candidate)socket.emit('call_ice',{to:callPeer,roomId:callRoomId,candidate:e.candidate});};
+    pc.onicecandidate=e=>{if(e.candidate)emitRealtimeEvent('call_ice',{to:callPeer,roomId:callRoomId,candidate:e.candidate}).catch(console.error);};
     const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
-    socket.emit('call_offer',{to:callPeer,roomId:callRoomId,offer,type,callerName:myUser.name,callerColor:myUser.color||'#087e7b'});
+    await api('/api/calls/notify','POST',{to:callPeer,roomId:callRoomId,type});
+    await emitRealtimeEvent('call_offer',{to:callPeer,roomId:callRoomId,offer,type,callerName:myUser.name,callerColor:myUser.color||'#087e7b'});
     clearTimeout(callRingTimer);
     callRingTimer=setTimeout(()=>{
       if(callDirection==='outgoing'&&!callConnectedAt){
@@ -1962,14 +2033,14 @@ async function acceptCall(){
     pc=new RTCPeerConnection(ICE_SERVERS);
     localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
     pc.ontrack=e=>{document.getElementById('remoteVideo').srcObject=e.streams[0];};
-    pc.onicecandidate=e=>{if(e.candidate)socket.emit('call_ice',{to:callPeer,roomId:callRoomId,candidate:e.candidate});};
+    pc.onicecandidate=e=>{if(e.candidate)emitRealtimeEvent('call_ice',{to:callPeer,roomId:callRoomId,candidate:e.candidate}).catch(console.error);};
     await pc.setRemoteDescription(new RTCSessionDescription(offer));
     const answer=await pc.createAnswer(); await pc.setLocalDescription(answer);
-    socket.emit('call_answer',{to:callPeer,roomId:callRoomId,answer});
+    await emitRealtimeEvent('call_answer',{to:callPeer,roomId:callRoomId,answer});
     markCallConnected();
   }catch(e){endCall(false,'failed');showToast('❌','Call failed',e.message);}
 }
-function rejectCall(){ document.getElementById('incomingCall').classList.remove('show'); window.KlasoraRefresh?.updateCall(callLogId,{status:'declined'}); socket?.emit('call_reject',{to:callPeer,roomId:callRoomId}); callLogId=null; callPeer=null; callRoomId=null; callDirection=null; }
+function rejectCall(){ document.getElementById('incomingCall').classList.remove('show'); window.KlasoraRefresh?.updateCall(callLogId,{status:'declined'}); emitRealtimeEvent('call_reject',{to:callPeer,roomId:callRoomId}).catch(console.error); callLogId=null; callPeer=null; callRoomId=null; callDirection=null; }
 function showCallOverlay(name,color,status,video){
   const ov=document.getElementById('callOverlay'); ov.classList.add('show');
   document.getElementById('callName').textContent=name;
@@ -2005,7 +2076,7 @@ function endCall(sendSignal=true,status){
   document.getElementById('callOverlay').classList.remove('show');
   document.getElementById('incomingCall').classList.remove('show');
   document.getElementById('remoteVideo').srcObject=null; document.getElementById('localVideo').srcObject=null;
-  if(sendSignal&&peer&&roomId) socket?.emit('call_end',{to:peer,roomId});
+  if(sendSignal&&peer&&roomId) emitRealtimeEvent('call_end',{to:peer,roomId,missed:status==='missed'}).catch(console.error);
   callPeer=null; callRoomId=null; callDirection=null;
 }
 function toggleMute(){ muted=!muted; localStream?.getAudioTracks().forEach(t=>t.enabled=!muted); const button=document.getElementById('muteBtn'); button.innerHTML=window.KlasoraIcons.markup(muted?'mic-off':'mic'); button.setAttribute('aria-pressed',String(muted)); button.title=muted?'Unmute microphone':'Mute microphone'; }
@@ -2091,12 +2162,9 @@ async function loadCourseFiles(){
 async function uploadCourseFile(input){
   const file=input.files[0]; if(!file||activeType!=='course')return;
   const err=document.getElementById('courseFileErr'); err.style.display='none';
-  const form=new FormData(); form.append('file',file);
   const folderId=document.getElementById('courseFileFolder').value;
-  if(folderId&&folderId!=='none')form.append('folderId',folderId);
   try{
-    const res=await fetch(apiUrl(`/api/courses/${activeId}/files`),{method:'POST',headers:{Authorization:`Bearer ${token}`},body:form});
-    const data=await res.json(); if(!res.ok)throw new Error(data.error||'Upload failed');
+    await uploadToSupabase(file,'course',{courseId:activeId,folderId:folderId&&folderId!=='none'?folderId:null});
     input.value=''; await loadCourseFiles();
   }catch(e){err.textContent=e.message;err.style.display='block';}
 }

@@ -229,6 +229,22 @@ create table if not exists course_file_folders (
 alter table course_files add column if not exists folder_id uuid references course_file_folders(id) on delete set null;
 create index if not exists idx_course_file_folders_course_id on course_file_folders(course_id);
 create index if not exists idx_course_files_folder_id on course_files(folder_id);
+
+create table if not exists pending_uploads (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references users(id) on delete cascade,
+  purpose text not null check (purpose in ('chat', 'course')),
+  bucket text not null check (bucket in ('chat-files', 'course-files')),
+  storage_path text not null unique,
+  original_name text not null,
+  expected_size bigint not null check (expected_size > 0),
+  course_id uuid references courses(id) on delete cascade,
+  folder_id uuid references course_file_folders(id) on delete set null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '30 minutes')
+);
+
+create index if not exists idx_pending_uploads_user_expires on pending_uploads(user_id, expires_at);
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('course-files', 'course-files', false, 26214400)
 on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit;
@@ -256,4 +272,58 @@ alter table courses enable row level security;
 alter table course_notes enable row level security;
 alter table course_files enable row level security;
 alter table course_file_folders enable row level security;
+alter table pending_uploads enable row level security;
 alter table users alter column password drop not null;
+
+create or replace function public.is_room_member(p_room_id text, p_user_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = pg_catalog, public
+as $$
+  select p_user_id = auth.uid() and exists (
+    select 1 from dms where room_id = p_room_id and p_user_id = any(members)
+    union all
+    select 1 from cliques where id::text = p_room_id and p_user_id = any(members)
+    union all
+    select 1 from courses where room_id = p_room_id and p_user_id = any(members)
+  );
+$$;
+
+revoke all on function public.is_room_member(text, uuid) from public;
+grant execute on function public.is_room_member(text, uuid) to authenticated;
+
+drop policy if exists "Klasora members can receive private room events" on realtime.messages;
+create policy "Klasora members can receive private room events"
+on realtime.messages for select to authenticated
+using (
+  split_part(realtime.topic(), ':', 1) = 'room'
+  and realtime.messages.extension in ('broadcast', 'presence')
+  and public.is_room_member(split_part(realtime.topic(), ':', 2), auth.uid())
+);
+
+drop policy if exists "Klasora members can publish private room events" on realtime.messages;
+create policy "Klasora members can publish private room events"
+on realtime.messages for insert to authenticated
+with check (
+  split_part(realtime.topic(), ':', 1) = 'room'
+  and public.is_room_member(split_part(realtime.topic(), ':', 2), auth.uid())
+  and (
+    realtime.messages.extension = 'presence'
+    or (
+      realtime.messages.extension = 'broadcast'
+      and realtime.messages.payload->>'event' in (
+        'typing', 'call_offer', 'call_answer', 'call_ice', 'call_end', 'call_reject'
+      )
+    )
+  )
+);
+
+drop policy if exists "Authenticated users can receive community events" on realtime.messages;
+create policy "Authenticated users can receive community events"
+on realtime.messages for select to authenticated
+using (
+  realtime.topic() = 'app:global'
+  and realtime.messages.extension = 'broadcast'
+);
