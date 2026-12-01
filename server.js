@@ -3,7 +3,6 @@ const express    = require('express');
 require('express-async-errors');
 const http       = require('http');
 const crypto     = require('crypto');
-const { Server } = require('socket.io');
 const { createClient } = require('@supabase/supabase-js');
 const bcrypt     = require('bcryptjs');
 const jwt        = require('jsonwebtoken');
@@ -14,6 +13,7 @@ const webpush    = require('web-push');
 const { getAuthRedirectUrl } = require('./auth-redirect');
 const { createCommunityPostHandlers, inspectCommunityPostSchema } = require('./community-posts');
 const { lookupUserByEmail, normalizeEmail } = require('./user-directory');
+const { createRealtimePublisher, publishRealtimeEvent } = require('./supabase-realtime');
 const {
   MAX_CHAT_UPLOAD_BYTES,
   MAX_COURSE_UPLOAD_BYTES,
@@ -24,7 +24,6 @@ const {
 
 const app    = express();
 const server = http.createServer(app);
-const io     = new Server(server, { cors: { origin: '*' }, maxHttpBufferSize: 10e6 });
 app.disable('x-powered-by');
 
 // ── MIDDLEWARE ────────────────────────────────────────────────
@@ -64,35 +63,21 @@ if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
 
 // ── SUPABASE ──────────────────────────────────────────────────
 const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY
+  || process.env.SUPABASE_SERVICE_ROLE_KEY;
+const supabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY
+  || process.env.SUPABASE_ANON_KEY;
+const supabaseKey = supabaseSecretKey || supabasePublishableKey;
 const supabase = supabaseUrl && supabaseKey
   ? createClient(supabaseUrl, supabaseKey, { auth: { persistSession: false, autoRefreshToken: false } })
   : null;
-const supabaseAuth = supabaseUrl && process.env.SUPABASE_ANON_KEY
-  ? createClient(supabaseUrl, process.env.SUPABASE_ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false } })
+const supabaseAuth = supabaseUrl && supabasePublishableKey
+  ? createClient(supabaseUrl, supabasePublishableKey, { auth: { persistSession: false, autoRefreshToken: false } })
   : null;
-
-const getPublicBackendOrigin = value => {
-  if (!value) return '';
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error('PUBLIC_BACKEND_URL must be an absolute HTTP(S) URL');
-  }
-  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
-    throw new Error('PUBLIC_BACKEND_URL must be an origin without credentials, path, query, or fragment');
-  }
-  if ((process.env.NODE_ENV === 'production' || process.env.VERCEL === '1') &&
-      (url.protocol !== 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
-    throw new Error('PUBLIC_BACKEND_URL must use a public HTTPS origin in production');
-  }
-  return url.origin;
-};
-const publicBackendUrl = getPublicBackendOrigin(process.env.PUBLIC_BACKEND_URL);
+const realtimePublisher = createRealtimePublisher(supabase);
 
 if (!supabase) {
-  console.warn('⚠️ Supabase not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env');
+  console.warn('⚠️ Supabase not configured. Set SUPABASE_URL and SUPABASE_SECRET_KEY in .env');
 }
 
 const snakeify = key => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
@@ -149,7 +134,7 @@ const toDbPayload = (obj = {}) => {
 
 const makeTableAdapter = (tableName, { defaultOrder = null, defaultAscending = false } = {}) => ({
   async find(filter = {}) {
-    if (!supabase) throw new Error('Supabase is not configured. Restart the server after adding SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to .env.');
+    if (!supabase) throw new Error('Supabase is not configured. Restart the server after adding SUPABASE_URL and SUPABASE_SECRET_KEY to .env.');
     let query = supabase.from(tableName).select('*');
     for (const [key, value] of Object.entries(filter)) {
       if (value === undefined) continue;
@@ -175,7 +160,7 @@ const makeTableAdapter = (tableName, { defaultOrder = null, defaultAscending = f
   },
 
   async findOne(filter = {}) {
-    if (!supabase) throw new Error('Supabase is not configured. Restart the server after adding SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to .env.');
+    if (!supabase) throw new Error('Supabase is not configured. Restart the server after adding SUPABASE_URL and SUPABASE_SECRET_KEY to .env.');
     let query = supabase.from(tableName).select('*');
     for (const [key, value] of Object.entries(filter)) {
       if (value === undefined) continue;
@@ -199,14 +184,14 @@ const makeTableAdapter = (tableName, { defaultOrder = null, defaultAscending = f
   },
 
   async create(payload) {
-    if (!supabase) throw new Error('Supabase is not configured. Restart the server after adding SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to .env.');
+    if (!supabase) throw new Error('Supabase is not configured. Restart the server after adding SUPABASE_URL and SUPABASE_SECRET_KEY to .env.');
     const { data, error } = await supabase.from(tableName).insert([toDbPayload(payload)]).select('*').single();
     if (error) throw error;
     return normalizeRow(data);
   },
 
   async findById(id) {
-    if (!supabase) throw new Error('Supabase is not configured. Restart the server after adding SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to .env.');
+    if (!supabase) throw new Error('Supabase is not configured. Restart the server after adding SUPABASE_URL and SUPABASE_SECRET_KEY to .env.');
     const { data, error } = await supabase.from(tableName).select('*').eq('id', id).maybeSingle();
     if (error && error.code !== 'PGRST116') throw error;
     return data ? normalizeRow(data) : null;
@@ -324,6 +309,7 @@ const Course = makeTableAdapter('courses', { defaultOrder: 'updated_at', default
 const Note = makeTableAdapter('course_notes', { defaultOrder: 'updated_at', defaultAscending: false });
 const CourseFile = makeTableAdapter('course_files', { defaultOrder: 'created_at', defaultAscending: false });
 const CourseFileFolder = makeTableAdapter('course_file_folders', { defaultOrder: 'name', defaultAscending: true });
+const PendingUpload = makeTableAdapter('pending_uploads');
 
 const courseHasMember = (course, userId) => (course?.members || [])
   .some(member => String(typeof member === 'string' ? member : (member.id || member._id)) === String(userId));
@@ -404,12 +390,13 @@ const validateCredentials = ({ name, email, password }, includeName = false) => 
 app.get('/api/config', (req, res) => {
   res.set('Cache-Control', 'no-store');
   res.json({
-    backendUrl: publicBackendUrl,
-    realtimeAvailable: Boolean(publicBackendUrl) || process.env.VERCEL !== '1'
+    realtimeAvailable: Boolean(supabaseUrl && supabasePublishableKey),
+    supabaseUrl: supabaseUrl || '',
+    supabaseAnonKey: supabasePublishableKey || ''
   });
 });
 
-const communityPostHandlers = createCommunityPostHandlers({ supabase, io });
+const communityPostHandlers = createCommunityPostHandlers({ supabase, io: realtimePublisher });
 app.get('/api/posts', auth, communityPostHandlers.list);
 app.post('/api/posts', auth, communityPostHandlers.create);
 app.get('/api/posts/:postId/comments', auth, communityPostHandlers.listComments);
@@ -423,7 +410,7 @@ app.post('/api/register', async (req, res) => {
     if (validationError) return res.status(400).json({ error: validationError });
     const normalizedEmail = email.trim().toLowerCase();
     if (await User.findOne({ email: normalizedEmail })) return res.status(400).json({ error: 'Email already registered' });
-    if (!supabaseAuth || !supabase) throw new Error('Supabase Auth is not configured. Set SUPABASE_ANON_KEY and restart the server.');
+    if (!supabaseAuth || !supabase) throw new Error('Supabase Auth is not configured. Set SUPABASE_PUBLISHABLE_KEY and restart the server.');
     const { data, error } = await supabaseAuth.auth.signUp({
       email: normalizedEmail,
       password,
@@ -443,7 +430,14 @@ app.post('/api/register', async (req, res) => {
     if (!data.session) {
       return res.status(201).json({ needsVerification: true, message: 'Check your email to verify your Klasora account before signing in.' });
     }
-    res.json({ token: signToken(user), user: safeUser(user) });
+    res.json({
+      token: signToken(user),
+      user: safeUser(user),
+      supabaseSession: data.session ? {
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token
+      } : null
+    });
   } catch (e) {
     console.error('Registration failed:', e);
     res.status(500).json({ error: 'Registration failed. Check the server configuration and try again.' });
@@ -455,7 +449,7 @@ app.post('/api/login', async (req, res) => {
     const { email, password } = req.body;
     const validationError = validateCredentials({ email, password });
     if (validationError) return res.status(400).json({ error: validationError });
-    if (!supabaseAuth) throw new Error('Supabase Auth is not configured. Set SUPABASE_ANON_KEY and restart the server.');
+    if (!supabaseAuth) throw new Error('Supabase Auth is not configured. Set SUPABASE_PUBLISHABLE_KEY and restart the server.');
     const { data, error } = await supabaseAuth.auth.signInWithPassword({
       email: email.trim().toLowerCase(),
       password
@@ -484,7 +478,14 @@ app.post('/api/login', async (req, res) => {
         : (error?.message || 'Incorrect email or password');
       return res.status(400).json({ error: authMessage });
     }
-    res.json({ token: signToken(user), user: safeUser(user) });
+    res.json({
+      token: signToken(user),
+      user: safeUser(user),
+      supabaseSession: data.session ? {
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token
+      } : null
+    });
   } catch (e) {
     console.error('Login failed:', e);
     res.status(500).json({ error: 'Login failed. Check the server configuration and try again.' });
@@ -529,7 +530,14 @@ app.post('/api/auth/sync', async (req, res) => {
         color: metadata.color || '#087e7b'
       });
     }
-    res.json({ token: signToken(user), user: safeUser(user) });
+    res.json({
+      token: signToken(user),
+      user: safeUser(user),
+      supabaseSession: {
+        access_token: accessToken,
+        refresh_token: req.body.refreshToken || ''
+      }
+    });
   } catch (e) {
     console.error('Google profile sync failed:', e);
     res.status(500).json({ error: 'Google sign-in succeeded, but the Klasora profile could not be created.' });
@@ -589,7 +597,7 @@ app.get('/api/users/search', auth, async (req, res) => {
     email,
     User,
     supabase,
-    resolveAuthUsers: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY)
+    resolveAuthUsers: Boolean(supabaseSecretKey)
   });
   if (!user) return res.status(404).json({ error: 'No Klasora user with that email. Confirm the account email and sign in to Klasora at least once.' });
   res.json(safeUser(user));
@@ -761,6 +769,23 @@ async function sendPush(userId, title, body, data = {}) {
     await webpush.sendNotification(user.pushSub, JSON.stringify({ title, body, data }));
   } catch (e) { if (e.statusCode === 410) await User.findByIdAndUpdate(userId, { pushSub: null }); }
 }
+
+app.post('/api/calls/notify', auth, async (req, res) => {
+  const roomId = typeof req.body?.roomId === 'string' ? req.body.roomId : '';
+  const recipientId = typeof req.body?.to === 'string' ? req.body.to : '';
+  const type = req.body?.type;
+  if (!roomId || roomId.length > 100 || !recipientId || !['audio', 'video'].includes(type)) {
+    return res.status(400).json({ error: 'A valid room, recipient, and call type are required' });
+  }
+  const room = await DM.findOne({ roomId });
+  if (!room || !courseHasMember(room, req.userId) || !courseHasMember(room, recipientId) || recipientId === req.userId) {
+    return res.status(403).json({ error: 'Calls are only available between direct-message participants' });
+  }
+  const caller = await User.findById(req.userId);
+  const callType = type === 'video' ? 'video' : 'voice';
+  await sendPush(recipientId, `Incoming ${callType} call`, `${caller?.name || 'A Klasora member'} is calling you.`, { url: '/?calls=1' });
+  res.json({ ok: true });
+});
 
 // ── DM ROUTES ─────────────────────────────────────────────────
 app.get('/api/dms', auth, async (req, res) => {
@@ -1168,7 +1193,211 @@ app.get('/api/messages/:roomId', auth, async (req, res) => {
   res.json(msgs.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)).slice(0, 100));
 });
 
+app.post('/api/messages', auth, async (req, res) => {
+  const roomId = typeof req.body.roomId === 'string' ? req.body.roomId : '';
+  const text = typeof req.body.text === 'string' ? req.body.text : '';
+  const type = req.body.type || 'text';
+  if (!roomId || text.length > 10000 || !['text', 'ai', 'image', 'file', 'voice'].includes(type)) {
+    return res.status(400).json({ error: 'Invalid message details' });
+  }
+  const target = await findChatRoom(roomId);
+  if (!target || !courseHasMember(target.room, req.userId)) {
+    return res.status(403).json({ error: 'You are not a member of this conversation' });
+  }
+  if (['image', 'file', 'voice'].includes(type) &&
+      (typeof req.body.fileUrl !== 'string' || typeof req.body.fileName !== 'string' ||
+       !Number.isSafeInteger(req.body.fileSize) || req.body.fileSize < 0)) {
+    return res.status(400).json({ error: 'Upload the attachment before sending the message' });
+  }
+  const sender = await User.findById(req.userId);
+  if (!sender) return res.status(404).json({ error: 'Your Klasora profile could not be found' });
+  const message = await Message.create({
+    roomId,
+    senderId: req.userId,
+    senderName: type === 'ai' ? 'Klasora AI' : sender.name,
+    senderColor: sender.color || '#087e7b',
+    text,
+    type,
+    fileUrl: req.body.fileUrl,
+    fileName: req.body.fileName,
+    fileSize: req.body.fileSize,
+    readBy: []
+  });
+  const lastMessageUpdate = { lastMsg: text || req.body.fileName || 'File', lastAt: new Date() };
+  if (target.type === 'dm') await DM.findByIdAndUpdate(target.room._id, lastMessageUpdate);
+  else if (target.type === 'clique') await Clique.findByIdAndUpdate(target.room._id, lastMessageUpdate);
+  await publishRealtimeEvent(supabase, `room:${roomId}`, 'new_message', message)
+    .catch(error => console.error('Realtime message broadcast failed:', error));
+
+  const memberIds = (target.room.members || [])
+    .map(member => String(typeof member === 'string' ? member : member._id || member.id))
+    .filter(memberId => memberId !== String(req.userId));
+  for (const memberId of memberIds) {
+    await sendPush(memberId, target.type === 'clique' ? `New message in ${target.room.name}` : `New message from ${sender.name}`,
+      'Open Klasora to read your message.', { url: `/?roomId=${encodeURIComponent(roomId)}` });
+  }
+  res.status(201).json(message);
+});
+
+app.patch('/api/messages/:roomId/read', auth, async (req, res) => {
+  const target = await findChatRoom(req.params.roomId);
+  if (!target || !courseHasMember(target.room, req.userId)) {
+    return res.status(403).json({ error: 'You are not a member of this conversation' });
+  }
+  const messages = await Message.find({ roomId: req.params.roomId });
+  const updates = [];
+  for (const message of messages) {
+    if (String(message.senderId) === String(req.userId) || (message.readBy || []).includes(req.userId)) continue;
+    const readBy = [...new Set([...(message.readBy || []), req.userId])];
+    const updated = await Message.findByIdAndUpdate(message._id, { readBy }, { new: true });
+    updates.push({ msgId: message._id, status: 'read', readBy: updated.readBy });
+  }
+  for (const update of updates) {
+    await publishRealtimeEvent(supabase, `room:${req.params.roomId}`, 'message_status', update)
+      .catch(error => console.error('Realtime read status broadcast failed:', error));
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/messages/:messageId/reactions', auth, async (req, res) => {
+  const message = await Message.findById(req.params.messageId);
+  if (!message) return res.status(404).json({ error: 'Message not found' });
+  const target = await findChatRoom(message.roomId);
+  if (!target || !courseHasMember(target.room, req.userId)) {
+    return res.status(403).json({ error: 'You are not a member of this conversation' });
+  }
+  const emoji = typeof req.body.emoji === 'string' ? req.body.emoji : '';
+  if (!/^[\p{Extended_Pictographic}\p{L}\d_+-]{1,16}$/u.test(emoji)) {
+    return res.status(400).json({ error: 'Choose a valid reaction' });
+  }
+  const updated = await Message.findByIdAndUpdate(message._id, { $inc: { [`reactions.${emoji}`]: 1 } }, { new: true });
+  await publishRealtimeEvent(supabase, `room:${message.roomId}`, 'message_updated', updated)
+    .catch(error => console.error('Realtime message reaction broadcast failed:', error));
+  res.json(updated);
+});
+
+app.delete('/api/messages/:messageId', auth, async (req, res) => {
+  const message = await Message.findById(req.params.messageId);
+  if (!message) return res.status(404).json({ error: 'Message not found' });
+  const target = await findChatRoom(message.roomId);
+  if (!target || !courseHasMember(target.room, req.userId)) {
+    return res.status(403).json({ error: 'You are not a member of this conversation' });
+  }
+  if (String(message.senderId) !== String(req.userId)) {
+    return res.status(403).json({ error: 'You can only delete your own messages' });
+  }
+  await Message.findOneAndDelete({ _id: message._id, senderId: req.userId });
+  const event = { msgId: message._id, roomId: message.roomId };
+  await publishRealtimeEvent(supabase, `room:${message.roomId}`, 'message_deleted', event)
+    .catch(error => console.error('Realtime message deletion broadcast failed:', error));
+  res.json({ ok: true });
+});
+
 // ── FILE UPLOAD ───────────────────────────────────────────────
+app.post('/api/uploads/prepare', auth, async (req, res) => {
+  const { purpose, courseId, folderId } = req.body;
+  const originalName = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 255) : '';
+  const size = req.body.size;
+  const maxBytes = purpose === 'course' ? MAX_COURSE_UPLOAD_BYTES : MAX_CHAT_UPLOAD_BYTES;
+  if (!['chat', 'course'].includes(purpose) || !originalName ||
+      !Number.isSafeInteger(size) || size < 1 || size > maxBytes) {
+    return res.status(400).json({ error: `Choose a valid file no larger than ${maxBytes / 1024 / 1024} MB` });
+  }
+  if (!supabase) return res.status(503).json({ error: 'File storage is not configured' });
+  let actualCourseId = null;
+  let actualFolderId = null;
+  if (purpose === 'course') {
+    if (!courseId || !await isCourseMember(courseId, req.userId)) {
+      return res.status(403).json({ error: 'You are not a member of this course' });
+    }
+    actualCourseId = courseId;
+    if (folderId) {
+      const folder = await CourseFileFolder.findById(folderId);
+      if (!folder || folder.courseId !== courseId) return res.status(400).json({ error: 'Invalid course folder' });
+      actualFolderId = folderId;
+    }
+  }
+
+  const bucket = purpose === 'course' ? 'course-files' : CHAT_FILE_BUCKET;
+  const randomName = crypto.randomUUID();
+  const storagePath = purpose === 'course'
+    ? `${actualCourseId}/${req.userId}/${randomName}`
+    : `${req.userId}/${randomName}`;
+  const pending = await PendingUpload.create({
+    userId: req.userId,
+    purpose,
+    bucket,
+    storagePath,
+    originalName,
+    expectedSize: size,
+    courseId: actualCourseId,
+    folderId: actualFolderId
+  });
+  try {
+    const { data, error } = await supabase.storage.from(bucket).createSignedUploadUrl(storagePath);
+    if (error) throw error;
+    res.status(201).json({ ticketId: pending._id, bucket, path: storagePath, token: data.token });
+  } catch (error) {
+    await PendingUpload.findOneAndDelete({ _id: pending._id });
+    console.error('Signed upload setup failed:', error);
+    res.status(503).json({ error: 'Unable to prepare a secure upload. Please try again.' });
+  }
+});
+
+app.post('/api/uploads/complete', auth, async (req, res) => {
+  const ticketId = req.body.ticketId;
+  if (typeof ticketId !== 'string' || !isUuid(ticketId)) return res.status(400).json({ error: 'Invalid upload ticket' });
+  const pending = await PendingUpload.findById(ticketId);
+  if (!pending || pending.userId !== req.userId) return res.status(404).json({ error: 'Upload ticket not found' });
+  if (new Date(pending.expiresAt).getTime() <= Date.now()) {
+    await removeStoredObject(pending.bucket, pending.storagePath, 'Expired upload');
+    await PendingUpload.findOneAndDelete({ _id: ticketId });
+    return res.status(410).json({ error: 'Upload expired. Please choose the file again.' });
+  }
+
+  try {
+    const { data, error } = await supabase.storage.from(pending.bucket).download(pending.storagePath);
+    if (error) throw error;
+    const buffer = Buffer.from(await data.arrayBuffer());
+    const maxBytes = pending.purpose === 'course' ? MAX_COURSE_UPLOAD_BYTES : MAX_CHAT_UPLOAD_BYTES;
+    if (!buffer.length || buffer.length > maxBytes || buffer.length !== pending.expectedSize) {
+      throw new UploadValidationError(`File must be no larger than ${maxBytes / 1024 / 1024} MB and match its declared size`);
+    }
+    const inspected = await inspectUpload(buffer);
+    if (pending.purpose === 'course') {
+      const file = await CourseFile.create({
+        courseId: pending.courseId,
+        uploadedBy: req.userId,
+        name: pending.originalName,
+        storagePath: pending.storagePath,
+        mimeType: inspected.mimeType,
+        size: buffer.length,
+        folderId: pending.folderId
+      });
+      await PendingUpload.findOneAndDelete({ _id: ticketId });
+      return res.status(201).json(file);
+    }
+
+    const { data: signedFile, error: signedFileError } = await supabase.storage
+      .from(pending.bucket).createSignedUrl(pending.storagePath, 60 * 60 * 24 * 365);
+    if (signedFileError) throw signedFileError;
+    await PendingUpload.findOneAndDelete({ _id: ticketId });
+    res.status(201).json({
+      url: signedFile.signedUrl,
+      name: pending.originalName,
+      size: buffer.length,
+      isImage: inspected.mimeType.startsWith('image/'),
+      isAudio: inspected.mimeType.startsWith('audio/')
+    });
+  } catch (error) {
+    await removeStoredObject(pending.bucket, pending.storagePath, 'Rejected upload');
+    await PendingUpload.findOneAndDelete({ _id: ticketId });
+    if (error instanceof UploadValidationError) return res.status(400).json({ error: error.message });
+    console.error('Upload verification failed:', error);
+    res.status(500).json({ error: 'Unable to verify this upload' });
+  }
+});
+
 app.post('/api/upload', auth, withUploadLimit(upload.single('file'), MAX_CHAT_UPLOAD_BYTES), async (req, res) => {
   let storagePath;
   try {
@@ -1384,220 +1613,6 @@ app.post('/api/pomodoro/complete', auth, async (req, res) => {
     { upsert: true, new: true }
   );
   res.json(stats);
-});
-
-// ── SOCKET.IO ─────────────────────────────────────────────────
-const onlineUsers = new Map();
-const pendingCalls = new Map();
-
-io.use((socket, next) => {
-  const decoded = verifyToken(socket.handshake.auth.token);
-  if (!decoded) return next(new Error('Unauthorized'));
-  socket.userId = decoded.id; next();
-});
-
-io.on('connection', async (socket) => {
-  const uid = socket.userId;
-  onlineUsers.set(uid, socket.id);
-  await User.findByIdAndUpdate(uid, { online: true });
-  io.emit('presence', { userId: uid, online: true });
-
-  // Auto-join rooms
-  const [dms, cliques, courses] = await Promise.all([DM.find({ members: uid }), Clique.find({ members: uid }), Course.find({ members: uid })]);
-  dms.forEach(d => socket.join(d.roomId));
-  cliques.forEach(c => socket.join(c._id.toString()));
-  courses.forEach(c => socket.join(c.roomId));
-
-  socket.on('join_room', async roomId => {
-    try {
-      const target = await findChatRoom(roomId);
-      if (!target || !courseHasMember(target.room, uid)) return socket.emit('error', 'You are not a member of this conversation');
-      socket.join(roomId);
-    } catch (error) {
-      socket.emit('error', error.message);
-    }
-  });
-
-  socket.on('send_message', async (data, acknowledge) => {
-    let acknowledged = false;
-    const respond = result => {
-      if (acknowledged) return;
-      acknowledged = true;
-      if (typeof acknowledge === 'function') acknowledge(result);
-    };
-    try {
-      if (!data || typeof data !== 'object') {
-        return respond({ ok: false, error: 'Invalid message.' });
-      }
-      const { roomId, text, senderName, senderColor, type, fileUrl, fileName, fileSize } = data;
-      const target = await findChatRoom(roomId);
-      if (!target || !courseHasMember(target.room, uid)) {
-        return respond({ ok: false, error: 'You are not a member of this conversation.' });
-      }
-      const msg = await Message.create({ roomId, senderId: uid, senderName, senderColor, text: text||'', type: type||'text', fileUrl, fileName, fileSize, readBy: [] });
-      const lastMessageUpdate = { lastMsg: text||fileName||'File', lastAt: new Date() };
-      if (target.type === 'dm') await DM.findByIdAndUpdate(target.room._id, lastMessageUpdate);
-      else if (target.type === 'clique') await Clique.findByIdAndUpdate(target.room._id, lastMessageUpdate);
-      io.to(roomId).emit('new_message', msg);
-      respond({ ok: true, messageId: msg._id });
-
-      // Push notification to offline members
-      const members = (target.room.members || []).map(member => typeof member === 'string' ? member : (member._id || member.id));
-      const hasOnlineRecipient = members.some(memberId => String(memberId) !== uid && onlineUsers.has(String(memberId)));
-      if (hasOnlineRecipient) {
-        const delivered = await Message.findByIdAndUpdate(msg._id, { deliveredAt: new Date() });
-        io.to(roomId).emit('message_status', { msgId: msg._id, status: 'delivered', deliveredAt: delivered.deliveredAt });
-      }
-      for (const memberId of members) {
-        if (String(memberId) !== uid) {
-          const memberSocket = onlineUsers.get(String(memberId));
-          if (!memberSocket) {
-            const title = target.type === 'clique' ? `New message in ${target.room.name}` : `New message from ${senderName}`;
-            await sendPush(memberId, title, 'Open Klasora to read your message.', { url: `/?roomId=${encodeURIComponent(roomId)}` });
-          }
-        }
-      }
-    } catch (e) {
-      if (acknowledged) {
-        console.error('Socket message notification failed:', e);
-        return;
-      }
-      console.error('Socket message send failed:', e);
-      respond({ ok: false, error: 'Unable to send message. Please try again.' });
-    }
-  });
-
-  socket.on('mark_room_read', async ({ roomId }) => {
-    try {
-      const target = await findChatRoom(roomId);
-      if (!target || !courseHasMember(target.room, uid)) return socket.emit('error', 'You are not a member of this conversation');
-      const messages = await Message.find({ roomId });
-      for (const msg of messages) {
-        if (msg.senderId === uid || (msg.readBy || []).includes(uid)) continue;
-        const readBy = [...new Set([...(msg.readBy || []), uid])];
-        const updated = await Message.findByIdAndUpdate(msg._id, { readBy });
-        io.to(roomId).emit('message_status', { msgId: msg._id, status: 'read', readBy: updated.readBy });
-      }
-    } catch (e) { socket.emit('error', e.message); }
-  });
-
-  socket.on('react', async ({ msgId, emoji }) => {
-    try {
-      const existing = await Message.findById(msgId);
-      if (!existing) return socket.emit('error', 'Message not found');
-      const target = await findChatRoom(existing.roomId);
-      if (!target || !courseHasMember(target.room, uid)) return socket.emit('error', 'You are not a member of this conversation');
-      const msg = await Message.findByIdAndUpdate(msgId, { $inc: { [`reactions.${emoji}`]: 1 } }, { new: true });
-      if (!msg) return socket.emit('error', 'Message not found');
-      io.to(msg.roomId).emit('message_updated', msg);
-    } catch (e) { socket.emit('error', e.message); }
-  });
-
-  socket.on('delete_message', async ({ msgId }) => {
-    try {
-      const msg = await Message.findById(msgId);
-      if (!msg) return socket.emit('error', 'Message not found');
-      const target = await findChatRoom(msg.roomId);
-      if (!target || !courseHasMember(target.room, uid)) return socket.emit('error', 'You are not a member of this conversation');
-      if (msg.senderId !== uid) return socket.emit('error', 'You can only delete your own messages');
-      await Message.findOneAndDelete({ _id: msgId, senderId: uid });
-      io.to(msg.roomId).emit('message_deleted', { msgId, roomId: msg.roomId });
-    } catch (e) { socket.emit('error', e.message); }
-  });
-
-  socket.on('typing', async ({ roomId, isTyping }) => {
-    try {
-      const target = await findChatRoom(roomId);
-      if (!target || !courseHasMember(target.room, uid)) return;
-      socket.to(roomId).emit('typing', { roomId, userId: uid, isTyping });
-    } catch (e) {
-      socket.emit('error', e.message);
-    }
-  });
-  const callRoomFor = async data => {
-    if (!data || typeof data.to !== 'string' || typeof data.roomId !== 'string') return null;
-    const target = await findChatRoom(data.roomId);
-    if (!target || target.type !== 'dm' || !courseHasMember(target.room, uid)) return null;
-    const memberIds = (target.room.members || []).map(member => String(typeof member === 'string' ? member : member._id || member.id));
-    return memberIds.includes(data.to) && data.to !== uid ? target : null;
-  };
-  const pendingCallKey = (roomId, callerId, recipientId) => `${roomId}|${callerId}|${recipientId}`;
-  socket.on('call_offer', async data => {
-    try {
-      if (!await callRoomFor(data)) return socket.emit('error', 'Calls are only available between direct-message participants');
-      const key = pendingCallKey(data.roomId, uid, data.to);
-      clearTimeout(pendingCalls.get(key)?.timer);
-      const pending = { answered: false, timer: null };
-      pending.timer = setTimeout(() => {
-        if (pendingCalls.get(key) === pending) pendingCalls.delete(key);
-      }, 120000);
-      pending.timer.unref?.();
-      pendingCalls.set(key, pending);
-      socket.to(data.to).emit('call_offer', { ...data, from: uid });
-    } catch (error) {
-      socket.emit('error', error.message);
-    }
-  });
-  socket.on('call_answer', async data => {
-    try {
-      if (!await callRoomFor(data)) return socket.emit('error', 'Calls are only available between direct-message participants');
-      const pending = pendingCalls.get(pendingCallKey(data.roomId, data.to, uid));
-      if (!pending) return;
-      pending.answered = true;
-      socket.to(data.to).emit('call_answer', { ...data, from: uid });
-    } catch (error) {
-      socket.emit('error', error.message);
-    }
-  });
-  socket.on('call_ice', async data => {
-    try {
-      if (!await callRoomFor(data)) return socket.emit('error', 'Calls are only available between direct-message participants');
-      socket.to(data.to).emit('call_ice', { ...data, from: uid });
-    } catch (error) {
-      socket.emit('error', error.message);
-    }
-  });
-  socket.on('call_end', async data => {
-    try {
-      if (!await callRoomFor(data)) return socket.emit('error', 'Calls are only available between direct-message participants');
-      const outgoingKey = pendingCallKey(data.roomId, uid, data.to);
-      const incomingKey = pendingCallKey(data.roomId, data.to, uid);
-      const key = pendingCalls.has(outgoingKey) ? outgoingKey : incomingKey;
-      const pending = pendingCalls.get(key);
-      if (pending) {
-        clearTimeout(pending.timer);
-        pendingCalls.delete(key);
-      }
-      const missed = Boolean(pending && !pending.answered);
-      socket.to(data.to).emit('call_end', { from: uid, missed });
-      const missedRecipient = key === outgoingKey ? data.to : uid;
-      if (missed && !onlineUsers.has(missedRecipient)) {
-        const callerId = key === outgoingKey ? uid : data.to;
-        const caller = await User.findById(callerId);
-        await sendPush(missedRecipient, 'Missed call', `${caller?.name || 'A Klasora member'} tried to reach you.`, { url: '/?calls=1' });
-      }
-    } catch (error) {
-      socket.emit('error', error.message);
-    }
-  });
-  socket.on('call_reject', async data => {
-    try {
-      if (!await callRoomFor(data)) return socket.emit('error', 'Calls are only available between direct-message participants');
-      const key = pendingCallKey(data.roomId, data.to, uid);
-      const pending = pendingCalls.get(key);
-      if (pending) clearTimeout(pending.timer);
-      pendingCalls.delete(key);
-      socket.to(data.to).emit('call_reject', { from: uid });
-    } catch (error) {
-      socket.emit('error', error.message);
-    }
-  });
-
-  socket.on('disconnect', async () => {
-    onlineUsers.delete(uid);
-    await User.findByIdAndUpdate(uid, { online: false, lastSeen: new Date() });
-    io.emit('presence', { userId: uid, online: false });
-  });
 });
 
 // ── SERVE FRONTEND ────────────────────────────────────────────

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 const jwt = require('jsonwebtoken');
 const { getAuthRedirectUrl } = require('../auth-redirect');
 const { createCommunityPostHandlers, inspectCommunityPostSchema } = require('../community-posts');
@@ -165,11 +166,11 @@ test('exports the Express app as the Vercel handler', () => {
   assert.equal(typeof exportedApp.server.listen, 'function');
 });
 
-test('keeps post-login startup working when the Socket.IO client is unavailable', async () => {
+test('keeps post-login startup working when Supabase Realtime is unavailable', async () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-  const socketFunction = html.match(/async function connectSocket\(\)\s*\{[\s\S]*?\n\}/)?.[0];
+  const realtimeFunction = html.match(/async function connectRealtime\(\)\s*\{[\s\S]*?\n\}/)?.[0];
   const appFunction = html.match(/function showApp\(\)\s*\{[\s\S]*?\n\}/)?.[0];
-  assert.ok(socketFunction, 'connectSocket must remain available in the application shell');
+  assert.ok(realtimeFunction, 'connectRealtime must remain available in the application shell');
   assert.ok(appFunction, 'showApp must remain available in the application shell');
 
   const notices = [];
@@ -185,11 +186,12 @@ test('keeps post-login startup working when the Socket.IO client is unavailable'
           : { classList: { add: className => visibleClasses.add(className) } };
       }
     },
-    loadSocketClient: () => Promise.reject(new Error('client unavailable')),
+    connectRealtime() { return realtimeFunction; },
     localStorage: { getItem: () => '1' },
-    REALTIME_AVAILABLE: true,
+    REALTIME_AVAILABLE: false,
+    supabaseClient: null,
+    realtimeConnectionNoticeShown: false,
     myUser: { _id: 'test-user', name: 'Test User', email: 'test@example.com', theme: 'dark' },
-    socket: null,
     showToast: (...notice) => notices.push(notice),
     applyTheme() {},
     renderMyProfile() {},
@@ -207,20 +209,20 @@ test('keeps post-login startup working when the Socket.IO client is unavailable'
     toggleTheme() {},
     updateNotificationPreference() {},
     doLogout() {},
-    persistAuthUser() {}
+    persistAuthUser() {},
+    realtimeChannels: new Map()
   };
 
-  assert.doesNotThrow(() => vm.runInNewContext(`${socketFunction}\n${appFunction}\nshowApp();`, context));
+  assert.doesNotThrow(() => vm.runInNewContext(`${realtimeFunction}\n${appFunction}\nshowApp();`, context));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(visibleClasses.has('show'), true);
-  assert.equal(context.socket, null);
   assert.ok(context.window.KlasoraBridge);
   assert.equal(refreshedShellOpened, true);
   assert.equal(notices.length, 1);
-  assert.match(notices[0][1], /Live chat unavailable/);
+  assert.match(notices[0][1], /Live features unavailable/);
 });
 
-test('does not clear a message when the realtime socket is disconnected', () => {
+test('does not clear a message when Supabase Realtime is unavailable', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
   const sendFunction = html.match(/function sendMsg\(\)\s*\{[\s\S]*?\n\}/)?.[0];
   assert.ok(sendFunction, 'sendMsg must remain available in the application shell');
@@ -231,7 +233,7 @@ test('does not clear a message when the realtime socket is disconnected', () => 
     pendingAttachment: null,
     pendingVoiceBlob: null,
     activeRoomId: 'test-room',
-    socket: { connected: false, emit() { assert.fail('must not emit while disconnected'); } },
+    supabaseClient: null,
     document: { getElementById: () => input },
     showToast: (...notice) => notices.push(notice)
   };
@@ -241,31 +243,27 @@ test('does not clear a message when the realtime socket is disconnected', () => 
   assert.match(notices[0][1], /Live chat unavailable/);
 });
 
-test('preserves a message until the server acknowledges it', () => {
+test('preserves a message until the API saves it', async () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
   const sendFunction = html.match(/function sendMsg\(\)\s*\{[\s\S]*?\n\}/)?.[0];
-  const emitFunction = html.match(/function emitChatMessage\([\s\S]*?\n\}/)?.[0];
+  const emitFunction = html.match(/(?:async )?function emitChatMessage\([\s\S]*?\n\}/)?.[0];
   assert.ok(sendFunction, 'sendMsg must remain available in the application shell');
   assert.ok(emitFunction, 'emitChatMessage must remain available in the application shell');
 
   const input = { value: 'Keep until saved', style: {} };
   const notices = [];
-  let acknowledge;
+  const requests = [];
   const emitted = [];
   const context = {
     pendingAttachment: null,
     pendingVoiceBlob: null,
     activeRoomId: 'test-room',
     myUser: { name: 'Test User', color: '#123456' },
-    socket: {
-      connected: true,
-      timeout: () => ({
-        emit: (event, message, callback) => {
-          emitted.push({ event, message });
-          acknowledge = callback;
-        }
-      })
-    },
+    supabaseClient: {},
+    api: (url, method, message) => new Promise((resolve, reject) => {
+      emitted.push({ url, method, message });
+      requests.push({ resolve, reject });
+    }),
     document: { getElementById: () => input },
     stopTyping() {},
     showToast: (...notice) => notices.push(notice)
@@ -273,117 +271,76 @@ test('preserves a message until the server acknowledges it', () => {
 
   vm.runInNewContext(`${emitFunction}\n${sendFunction}\nsendMsg();`, context);
   assert.equal(input.value, 'Keep until saved');
-  assert.equal(emitted[0].event, 'send_message');
+  assert.equal(emitted[0].url, '/api/messages');
+  assert.equal(emitted[0].method, 'POST');
   assert.equal(emitted[0].message.text, 'Keep until saved');
 
-  acknowledge(null, { ok: false, error: 'You are not a member of this conversation.' });
+  requests.shift().reject(new Error('You are not a member of this conversation.'));
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(input.value, 'Keep until saved');
   assert.match(notices[0][2], /not a member/);
 
   vm.runInNewContext('sendMsg();', context);
   assert.equal(input.value, 'Keep until saved');
-  acknowledge(null, { ok: true, messageId: 'saved-message' });
+  requests.shift().resolve({ id: 'saved-message' });
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(input.value, '');
 });
 
-test('loads the Socket.IO client from the configured backend', async () => {
+test('serves a bundled Supabase browser client and Vercel API entry point', async () => {
+  execFileSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'build-browser.js')]);
   const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-  const loaderFunction = html.match(/function loadSocketClient\(\)\s*\{[\s\S]*?\n\}/)?.[0];
-  assert.ok(loaderFunction, 'loadSocketClient must remain available in the application shell');
-
-  const script = {};
-  const context = {
-    io: undefined,
-    socketClientPromise: null,
-    apiUrl: path => `https://chat-api.example${path}`,
-    document: {
-      createElement: () => script,
-      head: {
-        appendChild() {
-          context.io = () => {};
-          script.onload();
-        }
-      }
-    }
-  };
-
-  await vm.runInNewContext(`${loaderFunction}\nloadSocketClient();`, context);
-  assert.equal(script.src, 'https://chat-api.example/socket.io/socket.io.js');
+  const clientBundle = await request('/supabase.js');
+  assert.equal(clientBundle.status, 200);
+  assert.match(clientBundle.headers.get('content-type') || '', /javascript/);
+  assert.match(html, /<script src="\/supabase\.js"><\/script>/);
+  assert.equal(fs.existsSync(path.join(__dirname, '..', 'api', 'index.js')), true);
+  const vercel = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'vercel.json'), 'utf8'));
+  assert.equal(vercel.buildCommand, 'npm run build');
+  assert.equal(vercel.builds[0].src, 'api/index.js');
 });
 
-test('does not attempt a realtime connection when the Vercel backend is unconfigured', async () => {
+test('explains that Supabase is required when live realtime configuration is missing', async () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-  const socketFunction = html.match(/async function connectSocket\(\)\s*\{[\s\S]*?\n\}/)?.[0];
-  assert.ok(socketFunction, 'connectSocket must remain available in the application shell');
+  const realtimeFunction = html.match(/async function connectRealtime\(\)\s*\{[\s\S]*?\n\}/)?.[0];
+  assert.ok(realtimeFunction, 'connectRealtime must remain available in the application shell');
 
   const notices = [];
   const context = {
     REALTIME_AVAILABLE: false,
-    socketConnectionNoticeShown: false,
-    loadSocketClient() { assert.fail('must not load a Vercel Socket.IO client'); },
+    realtimeConnectionNoticeShown: false,
+    supabaseClient: null,
     showToast: (...notice) => notices.push(notice)
   };
 
-  await vm.runInNewContext(`${socketFunction}\nconnectSocket();`, context);
-  assert.equal(context.socketConnectionNoticeShown, true);
-  assert.match(notices[0][2], /PUBLIC_BACKEND_URL/);
+  await vm.runInNewContext(`${realtimeFunction}\nconnectRealtime();`, context);
+  assert.equal(context.realtimeConnectionNoticeShown, true);
+  assert.match(notices[0][2], /Supabase URL and anon key/);
 });
 
-test('notifies once when the realtime connection fails and clears the warning on recovery', async () => {
+test('sends authenticated room broadcasts through the subscribed Supabase channel', async () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-  const socketFunction = html.match(/async function connectSocket\(\)\s*\{[\s\S]*?\n\}/)?.[0];
-  assert.ok(socketFunction, 'connectSocket must remain available in the application shell');
-
-  const handlers = new Map();
-  const notices = [];
-  const testSocket = {
-    on: (event, handler) => { handlers.set(event, handler); },
-    emit: (...event) => postEvents.push(event),
-    disconnect() {}
-  };
-  const postEvents = [];
-  const receivedMessages = [];
+  const emitFunction = html.match(/async function emitRealtimeEvent\([\s\S]*?\n\}/)?.[0];
+  assert.ok(emitFunction, 'emitRealtimeEvent must be available to chat, presence, and call signaling');
+  const sent = [];
   const context = {
-    io: () => testSocket,
-    loadSocketClient: () => Promise.resolve(),
-    window: { KlasoraRefresh: { handlePostEvent: (...event) => postEvents.push(event) } },
-    socket: null,
-    SERVER_URL: 'https://chat-api.example',
-    REALTIME_AVAILABLE: true,
-    token: 'test-token',
-    activeRoomId: 'room-1',
-    myUser: { _id: 'current-user' },
-    appendMessage: message => receivedMessages.push(message),
-    updateListPreview() {},
-    socketConnectionNoticeShown: false,
-    console: { error() {} },
-    showToast: (...notice) => notices.push(notice)
+    realtimeChannels: new Map([['room-1',{send:async event=>{sent.push(event);return 'ok';}}]]),
+    myUser:{_id:'current-user'}
   };
+  await vm.runInNewContext(`${emitFunction}\nemitRealtimeEvent('typing',{roomId:'room-1',isTyping:true});`,context);
+  assert.equal(sent[0].type,'broadcast');
+  assert.equal(sent[0].event,'typing');
+  assert.equal(sent[0].payload.from,'current-user');
+});
 
-  await vm.runInNewContext(`${socketFunction}\nconnectSocket();`, context);
-  handlers.get('connect_error')(new Error('connection refused'));
-  handlers.get('connect_error')(new Error('connection refused'));
-  assert.equal(notices.length, 1);
-  assert.match(notices[0][1], /Live chat unavailable/);
-
-  handlers.get('connect')();
-  assert.equal(notices.length, 2);
-  assert.match(notices[1][1], /Chat connection restored/);
-  assert.equal(context.socketConnectionNoticeShown, false);
-
-  const message = { roomId: 'room-1', text: 'Hello from the other user' };
-  handlers.get('new_message')(message);
-  assert.equal(receivedMessages.length, 1);
-  assert.equal(receivedMessages[0].text, message.text);
-  assert.equal(postEvents[0][0], 'mark_room_read');
-  assert.equal(postEvents[0][1].roomId, 'room-1');
-
-  handlers.get('post_created')({ id: 'post-1' });
-  assert.equal(postEvents[1][0], 'post_created');
-  assert.equal(postEvents[1][1].id, 'post-1');
-
-  handlers.get('connect_error')(new Error('Unauthorized'));
-  assert.equal(notices[2][1], 'Chat authentication failed');
+test('scopes Supabase Realtime access to authenticated community users and room members', () => {
+  const schema = fs.readFileSync(path.join(__dirname, '..', 'supabase', 'schema.sql'), 'utf8');
+  assert.match(schema, /p_user_id = auth\.uid\(\) and exists/);
+  assert.match(schema, /public\.is_room_member\(split_part\(realtime\.topic\(\), ':', 2\), auth\.uid\(\)\)/);
+  assert.match(schema, /realtime\.messages\.extension = 'presence'/);
+  assert.match(schema, /realtime\.messages\.payload->>'event' in \([\s\S]*?'typing'[\s\S]*?'call_reject'/);
+  assert.match(schema, /realtime\.topic\(\) = 'app:global'/);
+  assert.doesNotMatch(schema, /on realtime\.messages for (?:select|insert) to authenticated\s+(?:using|with check)\s*\(true\)/i);
 });
 
 async function request(route, options = {}) {
@@ -392,17 +349,33 @@ async function request(route, options = {}) {
 
 before(async () => {
   const originalJwtSecret = process.env.JWT_SECRET;
-  const originalPublicBackendUrl = process.env.PUBLIC_BACKEND_URL;
+  const originalSupabaseUrl = process.env.SUPABASE_URL;
+  const originalSupabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const originalSupabaseAnonKey = process.env.SUPABASE_ANON_KEY;
+  const originalSupabaseSecretKey = process.env.SUPABASE_SECRET_KEY;
+  const originalSupabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY;
   process.env.JWT_SECRET = jwtSecret;
-  process.env.PUBLIC_BACKEND_URL = 'https://chat-api.example';
+  process.env.SUPABASE_URL = '';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = '';
+  process.env.SUPABASE_ANON_KEY = '';
+  process.env.SUPABASE_SECRET_KEY = '';
+  process.env.SUPABASE_PUBLISHABLE_KEY = '';
   let app;
   try {
     app = require('../server');
   } finally {
     if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = originalJwtSecret;
-    if (originalPublicBackendUrl === undefined) delete process.env.PUBLIC_BACKEND_URL;
-    else process.env.PUBLIC_BACKEND_URL = originalPublicBackendUrl;
+    if (originalSupabaseUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = originalSupabaseUrl;
+    if (originalSupabaseServiceKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = originalSupabaseServiceKey;
+    if (originalSupabaseAnonKey === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = originalSupabaseAnonKey;
+    if (originalSupabaseSecretKey === undefined) delete process.env.SUPABASE_SECRET_KEY;
+    else process.env.SUPABASE_SECRET_KEY = originalSupabaseSecretKey;
+    if (originalSupabasePublishableKey === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    else process.env.SUPABASE_PUBLISHABLE_KEY = originalSupabasePublishableKey;
   }
   server = app.server;
   await new Promise((resolve, reject) => {
@@ -432,16 +405,17 @@ test('serves the application shell', async () => {
   const serviceWorker = await request('/sw.js');
   assert.equal(serviceWorker.status, 200);
   assert.match(await serviceWorker.text(), /Klasora/);
-  const socketClient = await request('/socket.io/socket.io.js');
-  assert.equal(socketClient.status, 200);
-  assert.match(socketClient.headers.get('content-type') || '', /javascript/);
 });
 
-test('returns the configured public backend origin without caching', async () => {
+test('returns only public Supabase configuration without caching', async () => {
   const response = await request('/api/config');
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
-  assert.deepEqual(await response.json(), { backendUrl: 'https://chat-api.example', realtimeAvailable: true });
+  assert.deepEqual(await response.json(), {
+    realtimeAvailable: false,
+    supabaseUrl: '',
+    supabaseAnonKey: ''
+  });
 });
 
 test('rejects protected routes without a token', async () => {
@@ -456,6 +430,8 @@ test('rejects protected routes without a token', async () => {
   }
   const join = await request(`/api/cliques/${cliqueId}/join`, { method: 'POST' });
   assert.equal(join.status, 401);
+  const notifyCall = await request('/api/calls/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal(notifyCall.status, 401);
 });
 
 test('validates community post inputs before database access', async () => {
